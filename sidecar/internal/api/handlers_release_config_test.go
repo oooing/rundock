@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -217,6 +218,49 @@ func validReleaseConfig() *releaseconfig.Config {
 	}
 }
 
+func TestReleaseConfigFixtureDoesNotOverwriteParentRepository(t *testing.T) {
+	parent := t.TempDir()
+	if output, err := exec.Command("git", "-C", parent, "init").CombinedOutput(); err != nil {
+		t.Fatalf("initialize parent repository: %v: %s", err, output)
+	}
+	manifest := filepath.Join(parent, filepath.FromSlash(releaseconfig.ManifestPath))
+	if err := os.MkdirAll(filepath.Dir(manifest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte("parent release config must remain unchanged\n")
+	if err := os.WriteFile(manifest, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the same setup with Go's temporary directory inside a checkout.
+	for _, name := range []string{"TMP", "TEMP", "TMPDIR"} {
+		t.Setenv(name, parent)
+	}
+	// A fresh subtest is needed because testing.T caches its first TempDir base.
+	t.Run("nested fixture", func(t *testing.T) {
+		router, repo, closeStore := newReleaseConfigAPIFixture(t)
+		defer closeStore()
+		relative, err := filepath.Rel(parent, repo)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			t.Fatalf("fixture must be inside parent repository: %s: %v", repo, err)
+		}
+		body, err := json.Marshal(validReleaseConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := requestAPI(t, router, http.MethodPut, "/api/apps/app1/release-config", body)
+		if res.Code != http.StatusOK {
+			t.Fatalf("save fixture config: %d %s", res.Code, res.Body.String())
+		}
+		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(releaseconfig.ManifestPath))); err != nil {
+			t.Errorf("config not saved inside fixture: %v", err)
+		}
+	})
+	actual, err := os.ReadFile(manifest)
+	if err != nil || !bytes.Equal(actual, original) {
+		t.Fatalf("parent configuration changed: %v: %s", err, actual)
+	}
+}
+
 func cloneReleaseConfig(t *testing.T, cfg *releaseconfig.Config) *releaseconfig.Config {
 	t.Helper()
 	raw, err := json.Marshal(cfg)
@@ -233,6 +277,11 @@ func cloneReleaseConfig(t *testing.T, cfg *releaseconfig.Config) *releaseconfig.
 func newReleaseConfigAPIFixture(t *testing.T) (http.Handler, string, func()) {
 	t.Helper()
 	repo := t.TempDir()
+	// Tests may run with TEMP inside the source checkout. Give every fixture
+	// its own Git root so release-config writes cannot escape into that checkout.
+	if output, err := exec.Command("git", "-C", repo, "init").CombinedOutput(); err != nil {
+		t.Fatalf("initialize isolated fixture repository: %v: %s", err, output)
+	}
 	if err := os.WriteFile(filepath.Join(repo, "package.json"), []byte(`{
   "name": "release-config-test",
   "version": "1.2.3",

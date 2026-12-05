@@ -3,10 +3,12 @@ package publisher
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -189,4 +191,58 @@ func TestBuildCommandCleansTempOnSuccessFailureAndCancel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildCommandPreservesExitStatusWhenChildHoldsOutput(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"0", "9"} {
+		t.Run(status, func(t *testing.T) {
+			t.Setenv("RUNDOCK_TEST_OUTPUT_PIPE", status)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			out, err := runBuildCommand(ctx, t.TempDir(), `"`+exe+`" -test.run=^TestBuildOutputPipeHelper$`)
+			if !strings.Contains(out, "build script completed") {
+				t.Fatalf("build output lost: %s", out)
+			}
+			if status == "0" {
+				if err != nil || !strings.Contains(out, "已关闭残留进程的日志连接") {
+					t.Fatalf("zero exit with inherited pipes: %v, %s", err, out)
+				}
+				return
+			}
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 9 {
+				t.Fatalf("nonzero exit was not preserved: %v, %s", err, out)
+			}
+		})
+	}
+}
+
+func TestBuildOutputPipeHelper(t *testing.T) {
+	mode := os.Getenv("RUNDOCK_TEST_OUTPUT_PIPE")
+	if mode == "" {
+		return
+	}
+	if mode == "hold" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+	status, err := strconv.Atoi(mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(exe, "-test.run=^TestBuildOutputPipeHelper$")
+	child.Env = append(os.Environ(), "RUNDOCK_TEST_OUTPUT_PIPE=hold")
+	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("build script completed")
+	os.Exit(status)
 }

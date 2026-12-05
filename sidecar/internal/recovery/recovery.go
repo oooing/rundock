@@ -37,11 +37,22 @@ type Issue struct {
 
 var conflictText = regexp.MustCompile(`(?i)(EADDRINUSE|address already in use|port\s+\d+\s+.*(?:occupied|in use)|端口\s*\d+.*(?:占用|已有)|only one usage of each socket)`)
 var portNumber = regexp.MustCompile(`(?i)(?:port[\s:=]+|端口\s*|:)(\d{2,5})\b`)
+var deniedBindingText = regexp.MustCompile(`(?i)(?:listen|bind|拒绝绑定端口).*?(?:EACCES|WSAEACCES|permission denied|access permissions|10013)`)
 
 func PortsFromLogs(lines []string) []int {
+	return portsMatchingLogs(lines, conflictText)
+}
+
+// File permission errors must not be classified as socket failures or authorize
+// terminating a process. Only a denied listen/bind operation supplies this evidence.
+func DeniedBindingPortsFromLogs(lines []string) []int {
+	return portsMatchingLogs(lines, deniedBindingText)
+}
+
+func portsMatchingLogs(lines []string, pattern *regexp.Regexp) []int {
 	found := map[int]bool{}
 	for _, line := range lines {
-		if !conflictText.MatchString(line) {
+		if !pattern.MatchString(line) {
 			continue
 		}
 		for _, m := range portNumber.FindAllStringSubmatch(line, -1) {

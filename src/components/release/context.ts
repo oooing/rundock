@@ -204,6 +204,7 @@ export interface ReleaseContext {
     localChecksPassed: ComputedRef<boolean>;
     remoteMissing: ComputedRef<boolean>;
     canSubmit: ComputedRef<boolean>;
+    submitBlockedReason: ComputedRef<string>;
     canPublish: ComputedRef<boolean>;
     canRetryRun: (run: ReleaseRun | null | undefined) => boolean;
     retryable: ComputedRef<boolean>;

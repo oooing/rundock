@@ -1,4 +1,25 @@
 {
+  "提交结果尚未确认，请先查看发布记录。": "The submission result is unconfirmed. Check the release history first.",
+  "文件忽略操作尚未完成，请重试或本次跳过。": "File exclusions are incomplete. Retry or skip them for this submission.",
+  "请使用本机生成操作。": "Use the local build action.",
+  "正在保存发布选择…": "Saving release choices…",
+  "发布选择保存失败，请重试保存。": "Could not save release choices. Retry saving.",
+  "检查设置尚未保存，请先保存设置。": "Save the check settings first.",
+  "正在取消暂存，请稍候…": "Unstaging files. Please wait…",
+  "发布配置正在编辑，请先保存或取消修改。": "Save or cancel your release configuration edits first.",
+  "正在准备发布配置，请稍候…": "Preparing release configuration. Please wait…",
+  "项目检查未通过，请查看上方的问题。": "Project checks failed. Review the issues above.",
+  "所选远程仓库不存在，请在设置中检查。": "The selected remote does not exist. Check the settings.",
+  "正在保存设置，请稍候…": "Saving settings. Please wait…",
+  "发布任务正在处理中。": "A release task is in progress.",
+  "请填写提交说明。": "Enter a commit message.",
+  "请填写有效的目标版本，例如 2.1.14。": "Enter a valid target version, such as 2.1.14.",
+  "更新说明已过期，请重新生成。": "Release notes are outdated. Generate them again.",
+  "请填写或生成更新说明。": "Write or generate release notes.",
+  "尚未确认可发布的新内容。": "New content for this release has not been confirmed.",
+  "请选择要发布的平台。": "Select a platform to release.",
+  "当前分支与配置的发布分支不一致，请检查发布设置。": "The current branch differs from the configured release branch. Check release settings.",
+  "所选平台的执行步骤或上传设置不完整，请检查发布设置。": "The selected platform's build steps or upload settings are incomplete. Check release settings.",
   "发现源码有变动，发布已停止。": "Source files changed. Publishing stopped.",
   "返回检查，重新核对并勾选文件，再生成。": "Go back to the review, check and select the files, then build again.",
   "发布副本缺少原生模块构建文件。": "The release snapshot is missing native module build files.",
@@ -1827,5 +1848,6 @@
   "与「{0}」调用相同启动脚本": "Calls the same startup script as “{0}”",
   "将访问入口合并到已有项目": "Merge links into existing project",
   "名称": "Name",
-  "编辑": "Edit"
+  "编辑": "Edit",
+  "端口绑定被系统拒绝": "Port binding denied by the system"
 }

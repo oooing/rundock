@@ -42,6 +42,12 @@ func (s *Server) startupIssue(id string) (*recovery.Issue, []recovery.Process, e
 	}
 	ports := recovery.PortsFromLogs(lines)
 	issue := &recovery.Issue{Code: "startup_failed", RunID: run.ID, Ports: ports, Conflicts: []recovery.Conflict{}}
+	if denied := recovery.DeniedBindingPortsFromLogs(lines); len(denied) > 0 {
+		issue.Code = "port_access_denied"
+		issue.Ports = denied
+		issue.Reason = fmt.Sprintf("系统拒绝绑定端口 %v（EACCES）。请修改项目端口并同步前后端代理配置；重复启动无法解除系统端口限制。", denied)
+		return issue, nil, nil
+	}
 	if len(ports) == 0 {
 		return issue, nil, nil
 	}

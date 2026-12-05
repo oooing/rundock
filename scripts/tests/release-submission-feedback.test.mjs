@@ -21,3 +21,10 @@ test('errors, changed plans, stale checks, cancellation and findings cannot appe
   assert.match(feedback({...ready,status:'cancelled'}).text,/已取消/)
   assert.match(feedback({...ready,needsAttention:true}).text,/处理/)
 })
+
+test('a disabled submission always exposes its blocking reason before ready or stale feedback', () => {
+  const blockedReason = '此平台还未设置在线发布，请补充设置。'
+  assert.deepEqual(feedback({ ...ready, blockedReason }), { tone: 'notice', text: blockedReason })
+  assert.equal(feedback({ ...ready, blockedReason, stale: true }).text, blockedReason)
+  assert.equal(feedback({ ...ready, blockedReason: '' }).tone, 'ready')
+})

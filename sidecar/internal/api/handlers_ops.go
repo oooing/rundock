@@ -175,14 +175,42 @@ func appView(a *store.App, s *Server) map[string]any {
 
 // ----- 操作 -----
 
+func (s *Server) waitForStartTurn(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for ctx.Err() == nil {
+		if s.startupMu.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+	return false
+}
+
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request, id string) {
-	if !s.startupMu.TryLock() {
-		writeError(w, 409, "已有启停操作进行中，请稍后重试")
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.waitForStartTurn(r.Context()) {
+		if r.Context().Err() == nil {
+			writeError(w, http.StatusConflict, "已有启停操作进行中，请稍后重试")
+		}
 		return
 	}
 	defer s.startupMu.Unlock()
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	if r.Context().Err() != nil {
+		return
+	}
+	if s.closing.Load() {
+		writeError(w, http.StatusServiceUnavailable, "后台正在退出")
 		return
 	}
 	var body struct {

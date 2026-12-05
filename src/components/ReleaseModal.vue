@@ -56,7 +56,7 @@ const {
   plannedTagNames, configNeedsSaving, selectedNeedsRemotePush, configuredAutomation, selectedHasTagPushTarget,
   automationTargetRequiresTag, willTriggerAutomation, automationBranchMismatch, willBuildWindowsInAutomation, willBuildTargetsInAutomation,
   releaseNotesOptionsSignature, targetSelectionValid, newContentState, releaseContentHint, blockingIssues,
-  localChecksPassed, remoteMissing, canSubmit, canPublish, canRetryRun,
+  localChecksPassed, remoteMissing, canSubmit, submitBlockedReason, canPublish, canRetryRun,
   retryable, customRetryConfirmation, retryUpload, uploadPaused, runFailureSummary,
   runFailureDetails, retryButtonLabel, retryGuidance, retryTargetNames, hasOnlineAction,
   hasExternalAction, remoteDestination, automationPageUrl, openAutomationPage, automationHandedOff,
@@ -117,6 +117,7 @@ const submissionFeedback = computed(() => releaseSubmissionFeedback({
   needsAttention: candidateNeedsAttention.value, stale: !!candidate.value && reviewStale.value,
   ready: candidateReady.value && canSubmit.value, status: candidate.value?.status,
   formal: createTag.value && syncPolicy.value !== 'local',
+  blockedReason: submitBlockedReason.value,
 }))
 const connectionFailedBeforeBuild = computed(() => activeRun.value?.status === 'failed' && !activeRun.value.commitSha
   && ['delivery_connecting', 'delivery_preflight'].includes(activeRun.value.stage))

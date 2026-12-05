@@ -1,10 +1,11 @@
 // These messages describe the pre-submit form, never a running release.
 export function releaseSubmissionFeedback(state: {
   busy: boolean; error: string; notice: string; needsAttention: boolean;
-  stale: boolean; ready: boolean; status?: string; formal: boolean;
+  stale: boolean; ready: boolean; status?: string; formal: boolean; blockedReason?: string;
 }) {
   if (state.busy) return null;
   if (state.error) return { tone: 'error', text: state.error };
+  if (state.blockedReason) return { tone: 'notice', text: state.blockedReason };
   if (state.notice) return { tone: 'notice', text: state.notice };
   if (state.status === 'cancelled') return { tone: 'notice', text: '检查已取消，尚未提交。' };
   if (state.needsAttention) return { tone: 'notice', text: '尚未提交，请先处理检查发现的问题。' };

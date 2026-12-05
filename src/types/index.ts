@@ -7,7 +7,7 @@ export type { PortResolution, PortConflict, PortResolutionState } from './portRe
 export type AppStatus = 'starting' | 'running' | 'degraded' | 'stopping' | 'stopped' | 'failed' | 'checking' | 'unknown'
 
 export interface StartupIssue {
-  code: 'startup_failed' | 'port_in_use'
+  code: 'startup_failed' | 'port_in_use' | 'port_access_denied'
   runId: string
   ports: number[]
   conflicts: { port: number; pid: number; name: string; safe: boolean }[]

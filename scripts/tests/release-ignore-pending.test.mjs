@@ -77,10 +77,12 @@ test('after an ignore failure, skip only excludes remaining files for this submi
 })
 
 test('pending ignore locks the real submission eligibility until resolved', () => {
-  const deps = { computed: vue.computed }
+  const deps = { computed: vue.computed, tr: text => text }
   for (const name of ['submissionUncertain','ignoringFile','localBuildOnly','safetySettingsDirty','unstaging','configFileDirty','configEditorOpen','configSaving','configScanning','remoteMissing','savingProfile','preflightStale','activeRun','publishing','createTag']) deps[name] = vue.ref(false)
   Object.assign(deps, { pendingIgnoreCount: vue.ref(0), syncPolicy: vue.ref('always'), preferenceStatus: vue.ref('saved'), localChecksPassed: vue.ref(true), commitMessage: vue.ref('change'), newContentState: vue.ref('new'), targetSelectionValid: vue.ref(true) })
-  const { canSubmit } = loadMembers(['canSubmit'], deps)
+  Object.assign(deps, { syncDeliveryMissing: vue.ref(false), targetSelectionMissing: vue.ref(false), automationBranchMismatch: vue.ref(false) })
+  const { submitBlockedReason } = loadMembers(['submitBlockedReason'], deps)
+  const { canSubmit } = loadMembers(['canSubmit'], { ...deps, submitBlockedReason })
   assert.equal(canSubmit.value, true)
   deps.pendingIgnoreCount.value = 2; assert.equal(canSubmit.value, false)
   deps.pendingIgnoreCount.value = 1; assert.equal(canSubmit.value, false)

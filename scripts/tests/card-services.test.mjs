@@ -54,13 +54,14 @@ test('active states with no discovered services never fall back to history or hi
   }
 })
 
-test('stopped and failed projects keep their addresses without a live status', () => {
+test('stopped and failed projects only retain historical ports in details', () => {
   for (const status of ['failed', 'stopped', 'checking', 'unknown']) {
-    const rows = cardServices({ status, services: [], knownServices: [service(5173, 'frontend'), service(8000, 'backend')] })
-    assert.equal(rows.length, 2)
-    assert.ok(rows.every(r => r.source === 'history'))
+    const app = { status, services: [], knownServices: [service(5173, 'frontend'), service(8000, 'backend')] }
+    assert.deepEqual(cardServices(app), [])
+    assert.deepEqual(cardServiceDetails(app).history.map(row => row.port), [5173, 8000])
     // Also tolerate a legacy backend returning stale services as current.
-    assert.equal(cardServices({ status, services: [service(5173)] })[0].source, 'history')
+    assert.deepEqual(cardServices({ status, services: [service(5173)] }), [])
+    assert.equal(cardServiceDetails({ status, services: [service(5173)] }).history[0].source, 'history')
   }
 })
 
@@ -77,9 +78,9 @@ test('deduplicates valid integer ports across visible services and detail groups
       knownServices: [service(7890), service(8009), service(8009), ...invalid.map(p => service(p))],
       portHints: [7890, 8009, 1, 65535, 1, ...invalid] }
     const rows = cardServices(app), details = cardServiceDetails(app)
-    assert.deepEqual(rows.map(r => r.port), status === 'running' ? [7890] : [7890, 8009])
-    assert.deepEqual(details.history.map(r => r.port), status === 'running' ? [8009] : [])
+    assert.deepEqual(rows.map(r => r.port), status === 'running' ? [7890] : [])
+    assert.deepEqual(details.history.map(r => r.port), status === 'running' ? [8009] : [7890, 8009])
     assert.deepEqual(details.configured.map(r => r.port), [1, 65535])
-    assert.equal(rows[0].role, 'frontend')
+    assert.equal((rows[0] || details.history[0]).role, 'frontend')
   }
 })

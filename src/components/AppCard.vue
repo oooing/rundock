@@ -273,7 +273,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
           <span class="svc-port mono">:{{ svc.port }}</span>
         </div>
       </div>
-      <div v-if="a.lastUrl && !primaryURLInServices" class="meta-row url" :class="{ dim: !urlReachable }">
+      <div v-if="urlReachable && a.lastUrl && !primaryURLInServices" class="meta-row url">
         <span class="k">{{ tr('访问地址') }}</span>
         <a class="v mono" :href="a.lastUrl" :title="a.lastUrl + (urlReachable ? '' : tr('（服务未运行）'))" @click.prevent="emit('open-url', a.id)">{{ a.lastUrl }}</a>
       </div>
@@ -303,7 +303,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
       </div>
       <div class="utility-actions">
         <button class="ghost icon" :title="tr('查看日志')" :aria-label="tr('查看日志')" @click="emit('log', a.id)"><UiIcon name="log" /></button>
-        <button class="ghost icon" :class="{ dim: a.lastUrl && !urlReachable }" :title="a.lastUrl ? (urlReachable ? tr('打开 URL') : tr('服务未运行，URL 可能无法访问')) : tr('暂无 URL')" :aria-label="tr('打开 URL')" :disabled="!a.lastUrl" @click="emit('open-url', a.id)"><UiIcon name="external-link" /></button>
+        <button class="ghost icon" :title="urlReachable && a.lastUrl ? tr('打开 URL') : tr('暂无 URL')" :aria-label="tr('打开 URL')" :disabled="!urlReachable || !a.lastUrl" @click="emit('open-url', a.id)"><UiIcon name="external-link" /></button>
         <button class="ghost icon" :title="tr('打开目录')" :aria-label="tr('打开目录')" @click="emit('open-dir', a.id)"><UiIcon name="folder" /></button>
         <details ref="manageDetails" class="manage" @toggle="onManageToggle" @focusout="onMenuFocusOut">
           <summary ref="manageSummary" :title="tr('更多操作')" :aria-label="tr('更多操作')" :aria-disabled="operationBusy || undefined" @click="operationBusy && $event.preventDefault()"><UiIcon name="more-vertical" :size="18" /></summary>

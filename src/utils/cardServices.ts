@@ -22,16 +22,13 @@ export function browserEntryLabel(service: CardService): string {
 
 // The card count describes discovered services, never configuration candidates.
 export function cardServices(app: AppView): CardService[] {
+  if (!activeStates.includes(app.status)) return []
   const rows: CardService[] = []
   const ports = new Set<number>()
-  const active = activeStates.includes(app.status)
-  const sources = active ? [app.services] : [app.services, app.knownServices]
-  for (const services of sources) {
-    for (const service of services || []) {
-      if (!validPort(service.port) || ports.has(service.port)) continue
-      ports.add(service.port)
-      rows.push({ ...service, source: active ? 'current' : 'history' })
-    }
+  for (const service of app.services || []) {
+    if (!validPort(service.port) || ports.has(service.port)) continue
+    ports.add(service.port)
+    rows.push({ ...service, source: 'current' })
   }
   return sortServices(rows)
 }
@@ -41,7 +38,9 @@ export function cardServiceDetails(app: AppView): { history: CardService[]; conf
   const ports = new Set(cardServices(app).map(service => service.port))
   const history: CardService[] = []
   const configured: CardService[] = []
-  for (const service of app.knownServices || []) {
+  const historicalServices = activeStates.includes(app.status)
+    ? app.knownServices || [] : [...(app.services || []), ...(app.knownServices || [])]
+  for (const service of historicalServices) {
     if (!validPort(service.port) || ports.has(service.port)) continue
     ports.add(service.port)
     history.push({ ...service, source: 'history' })

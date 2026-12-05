@@ -163,26 +163,40 @@ export function installSelection(ctx: ReleaseContext) {
     ctx.localChecksPassed = computed(() => !!ctx.preflight.value && !ctx.blockingIssues.value.length
         && (ctx.preflight.value.canRelease || ctx.preflight.value.blockingIssues.length > 0));
     ctx.remoteMissing = computed(() => ctx.pushRemote.value && !!ctx.preflight.value && !ctx.preflight.value.remotes.includes(ctx.remoteName.value));
-    ctx.canSubmit = computed(() => {
-        if (ctx.submissionUncertain.value) return false;
-        if (ctx.ignoringFile.value || ctx.pendingIgnoreCount.value > 0) return false;
+    ctx.submitBlockedReason = computed(() => {
+        if (ctx.submissionUncertain.value) return tr('提交结果尚未确认，请先查看发布记录。');
+        if (ctx.ignoringFile.value || ctx.pendingIgnoreCount.value > 0) return tr('文件忽略操作尚未完成，请重试或本次跳过。');
         // Current-version packaging uses the isolated local-build API, never release/commit.
-        if (ctx.localBuildOnly.value || (ctx.syncPolicy.value === 'auto' && !ctx.syncRepository.value))
-            return false;
-        if (ctx.preferenceStatus.value === 'saving' || ctx.preferenceStatus.value === 'error')
-            return false;
+        if (ctx.localBuildOnly.value) return tr('请使用本机生成操作。');
+        if (ctx.syncPolicy.value === 'auto' && !ctx.syncRepository.value) return ctx.syncNotice.value;
+        if (ctx.preferenceStatus.value === 'saving') return tr('正在保存发布选择…');
+        if (ctx.preferenceStatus.value === 'error') return tr('发布选择保存失败，请重试保存。');
         if (ctx.safetySettingsDirty.value)
-            return false;
-        if (ctx.unstaging.value || ctx.configFileDirty.value || ctx.configEditorOpen.value || ctx.configSaving.value || ctx.configScanning.value)
-            return false;
-        if (!ctx.localChecksPassed.value || ctx.remoteMissing.value || ctx.savingProfile.value || ctx.preflightStale.value || ctx.activeRun.value || ctx.publishing.value || !ctx.commitMessage.value.trim())
-            return false;
-        if (ctx.createTag.value && (!ctx.versionValid.value || ctx.releaseNotesLoading.value || (ctx.releaseNotesStale.value && !ctx.releaseNotesDirty.value) || !ctx.releaseNotes.value.trim()))
-            return false;
+            return tr('检查设置尚未保存，请先保存设置。');
+        if (ctx.unstaging.value) return tr('正在取消暂存，请稍候…');
+        if (ctx.configFileDirty.value || ctx.configEditorOpen.value) return tr('发布配置正在编辑，请先保存或取消修改。');
+        if (ctx.configSaving.value || ctx.configScanning.value) return tr('正在准备发布配置，请稍候…');
+        if (!ctx.localChecksPassed.value) return ctx.blockingIssues.value[0]?.message || tr('项目检查未通过，请查看上方的问题。');
+        if (ctx.remoteMissing.value) return tr('所选远程仓库不存在，请在设置中检查。');
+        if (ctx.savingProfile.value) return tr('正在保存设置，请稍候…');
+        if (ctx.preflightStale.value) return tr('设置或代码状态已变化，请刷新项目信息。');
+        if (ctx.activeRun.value || ctx.publishing.value) return tr('发布任务正在处理中。');
+        if (!ctx.commitMessage.value.trim()) return tr('请填写提交说明。');
+        if (ctx.createTag.value) {
+            if (!ctx.versionValid.value) return tr('请填写有效的目标版本，例如 2.1.14。');
+            if (ctx.releaseNotesLoading.value) return tr('正在生成更新说明…');
+            if (ctx.releaseNotesStale.value && !ctx.releaseNotesDirty.value) return tr('更新说明已过期，请重新生成。');
+            if (!ctx.releaseNotes.value.trim()) return tr('请填写或生成更新说明。');
+        }
         if (ctx.newContentState.value !== 'new')
-            return false;
-        return ctx.targetSelectionValid.value;
+            return ctx.releaseContentHint.value || tr('尚未确认可发布的新内容。');
+        if (ctx.syncDeliveryMissing.value) return ctx.syncNotice.value;
+        if (ctx.targetSelectionMissing.value) return tr('请选择要发布的平台。');
+        if (ctx.automationBranchMismatch.value) return tr('当前分支与配置的发布分支不一致，请检查发布设置。');
+        if (!ctx.targetSelectionValid.value) return tr('所选平台的执行步骤或上传设置不完整，请检查发布设置。');
+        return '';
     });
+    ctx.canSubmit = computed(() => !ctx.submitBlockedReason.value);
     ctx.canPublish = computed(() => ctx.candidateReady.value && ctx.canSubmit.value);
     ctx.canRetryRun = function (run: ReleaseRun | null | undefined) {
         return !!run && run.status === 'failed' && !!run.commitSha && run.errorCode !== 'build_changed_tree' && [

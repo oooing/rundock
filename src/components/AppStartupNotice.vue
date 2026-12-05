@@ -16,6 +16,7 @@ const runtimeMessage = computed(() => {
 })
 const title = computed(() => {
   if (props.checking) return tr('正在检查失败原因…')
+  if (props.issue?.code === 'port_access_denied') return tr('端口绑定被系统拒绝')
   if (props.issue?.conflicts.length) return tr('端口 {0} 被占用', [[...new Set(props.issue.conflicts.map(conflict => conflict.port))].join('、')])
   return tr('启动失败')
 })
@@ -43,7 +44,7 @@ const description = computed(() => {
   </div>
   <template v-else-if="app.status === 'failed'">
     <button type="button" class="failure-log-link" @click="emit('log')"><UiIcon name="alert-circle" :size="18" /><strong>{{ title }}</strong><span>{{ tr('查看失败日志') }}</span><UiIcon name="arrow-right" :size="14" /></button>
-    <details class="startup-error" :aria-busy="checking">
+    <details class="startup-error" :open="issue?.code === 'port_access_denied'" :aria-busy="checking">
       <summary><strong>{{ tr('原因与处理') }}</strong><UiIcon class="issue-chevron" name="chevron-down" :size="13" /></summary>
       <div class="issue-content">
         <p v-if="description">{{ description }}</p>

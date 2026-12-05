@@ -2,6 +2,7 @@ package publisher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -55,6 +56,15 @@ func runBuildCommand(ctx context.Context, dir, command string) (logText string, 
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
+		// Exec only returns ErrWaitDelay after a zero exit code, when descendants
+		// still hold the output pipes open. The job is closed before scratch
+		// cleanup, and release artifacts still go through normal verification.
+		if errors.Is(err, exec.ErrWaitDelay) {
+			if err := ctx.Err(); err != nil {
+				return redactSensitiveLog(out.String()), err
+			}
+			return redactSensitiveLog(out.String()) + "\n构建命令已正常退出，已关闭残留进程的日志连接。", nil
+		}
 		return redactSensitiveLog(out.String()), err
 	case <-ctx.Done():
 		closeJob()

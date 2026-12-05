@@ -38,6 +38,7 @@ test('failed card has a direct icon button for this project log, outside collaps
     './AppStartupNotice.vue': { default: noticeComponent },
     './PortResolutionDialog.vue': { default: { setup: () => () => null } },
     './RestartDialog.vue': { default: { setup: () => () => null } },
+    './ProjectAccessLinks.vue': { default: { setup: () => () => null } },
     '@/utils/cardServices': compile(read('src/utils/cardServices.ts')),
     '@/utils/cardColors': compile(read('src/utils/cardColors.ts')),
     '@/stores/motion': { runningEffect: vue.ref('breathe'), startingEffect: vue.ref('sweep') },
@@ -71,6 +72,8 @@ test('failed card has a direct icon button for this project log, outside collaps
     assert.ok(nodes.some(el=>el.type==='button'&&el.props['aria-label']==='查看日志'), 'regular log icon remains available')
     assert.ok(nodes.some(el=>el.text==='启动脚本'))
     assert.equal(nodes.filter(el=>el.props.class==='svc-row').length,0, 'configured hints are not discovered services')
+    assert.ok(!nodes.some(el => el.type === 'a' && el.props.href === fixture.lastUrl), 'failed card must not expose a stale URL')
+    assert.equal(nodes.find(el => el.type === 'button' && el.props['aria-label'] === '打开 URL').props.disabled, true)
     assert.ok(!nodes.some(el=>el.text==='可以重新启动'), 'free port must not make a failed start look successful')
     const service = (port, role = 'unknown') => ({ id: String(port), port, role, url: `http://localhost:${port}`, health: 'healthy' })
     const liveServices = [service(9100, 'frontend'), service(18009, 'backend'), service(8081)]
@@ -113,8 +116,7 @@ test('failed card has a direct icon button for this project log, outside collaps
     fixture.status = 'stopped'
     await vue.nextTick()
     const stoppedRows = all(root).filter(el => el.props.class === 'svc-row')
-    assert.equal(stoppedRows.length, 4, 'last-known addresses remain available after stopping')
-    assert.ok(stoppedRows.every(el => all(el).some(n => n.text === '上次发现')))
+    assert.equal(stoppedRows.length, 0, 'last-known addresses belong only in runtime details')
     for (const state of ['checking', 'unknown', 'running', 'conflict']) {
       fixture.runtimeCheck = { state, message: 'Runtime check fixture', conflicts: state === 'conflict' ? [{port:3000,pid:99,name:'other.exe'}] : [] }
       fixture.status = state === 'running' ? 'running' : state === 'conflict' ? 'stopped' : state

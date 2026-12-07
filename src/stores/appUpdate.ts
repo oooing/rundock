@@ -10,6 +10,7 @@ export const appUpdate = reactive({
   phase: 'idle' as 'idle' | 'checking' | 'available' | 'current' | 'downloading' | 'ready' | 'staging' | 'planning' | 'confirming' | 'scheduled' | 'installing' | 'installed' | 'restoring' | 'finished',
   info: null as AppUpdateInfo | null,
   downloaded: 0, total: 0, error: '', dialogOpen: false,
+  checkFailed: false, checkAttempts: 0,
   plan: null as UpdatePlan | null, report: null as UpdateReport | null,
 })
 // One explanation for the sidebar, settings and dialog. Installed files do not
@@ -23,13 +24,15 @@ export const installedUpdateCopy = computed(() => {
   }
 })
 let startupUpdateStarted = false
+const checkRetryDelays = [10_000, 30_000, 60_000]
+let checkingUpdate = false
 let stagePending = false
 let cancelPending = false
 let confirmationPhase: 'ready' | 'scheduled' | 'installed' = 'ready'
 let reportTimer: ReturnType<typeof setTimeout> | undefined
 let statusRevision = 0
 let statusRequest: { revision: number; promise: Promise<boolean> } | undefined
-const busy = () => stagePending || cancelPending || ['checking', 'downloading', 'staging', 'planning', 'installing', 'restoring'].includes(appUpdate.phase)
+const busy = () => checkingUpdate || stagePending || cancelPending || ['checking', 'downloading', 'staging', 'planning', 'installing', 'restoring'].includes(appUpdate.phase)
 const hasInstalledRecord = () => appUpdate.phase === 'installed' && appUpdate.report?.phase === 'staged'
 const waitingForStatus = () => ['staging', 'restoring'].includes(appUpdate.phase) || ((hasInstalledRecord() || appUpdate.phase === 'finished') && appUpdate.dialogOpen)
 function clearReportTimer() {
@@ -81,6 +84,7 @@ export function refreshUpdateStatus({ background = false }: UpdateOptions = {}):
       // Older schedules may already refer to an installed version (no installer).
       const installedLocally = report.phase === 'staged' || (report.phase === 'scheduled' ? report.installer === null : previousInfo?.installedLocally === true)
       appUpdate.report = report
+      appUpdate.checkFailed = false
       appUpdate.info = { version: report.version, notes: '', url: '', size: 0, ...previousInfo, installedLocally }
       appUpdate.phase = report.phase === 'staged' ? 'installed'
         : report.phase === 'staging' ? 'staging'
@@ -117,16 +121,36 @@ export async function checkAppUpdate({ background = false }: UpdateOptions = {})
     return
   }
   const previous = appUpdate.phase
+  checkingUpdate = true
   invalidateStatus()
-  appUpdate.phase = 'checking'; appUpdate.error = ''
+  appUpdate.phase = 'checking'; appUpdate.error = ''; appUpdate.checkFailed = false; appUpdate.checkAttempts = 0
+  appUpdate.info = null
+  if (!background) appUpdate.dialogOpen = true
   try {
     // Reconcile persisted work before checking again, including after a status-read failure.
     if (!await refreshUpdateStatus({ background: true })) {
-      appUpdate.info = await invoke<AppUpdateInfo | null>('check_app_update')
-      appUpdate.phase = appUpdate.info?.installedLocally ? 'installed' : appUpdate.info ? 'available' : 'current'
+      for (let attempt = 0; attempt <= checkRetryDelays.length; attempt++) {
+        appUpdate.checkAttempts = attempt + 1
+        try {
+          appUpdate.info = await invoke<AppUpdateInfo | null>('check_app_update')
+          appUpdate.phase = appUpdate.info?.installedLocally ? 'installed' : appUpdate.info ? 'available' : 'current'
+          return
+        } catch (error) {
+          if (attempt === checkRetryDelays.length) {
+            appUpdate.checkFailed = true
+            appUpdate.error = String(error)
+            // A previous successful check does not establish today's update status.
+            appUpdate.phase = 'idle'
+            return
+          }
+          // Keep checking/busy across backoff. Neither the error nor a new-version
+          // notice is exposed until this round succeeds or exhausts all retries.
+          await new Promise<void>(resolve => setTimeout(resolve, checkRetryDelays[attempt]))
+        }
+      }
     }
-    if (!background) openAppUpdate()
   } catch (error) { appUpdate.error = String(error); appUpdate.phase = previous }
+  finally { checkingUpdate = false }
 }
 export async function downloadAppUpdate() {
   if (busy() || !appUpdate.info || !['available', 'ready'].includes(appUpdate.phase)) return

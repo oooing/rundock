@@ -1,4 +1,12 @@
 {
+  "错误详情": "Error details",
+  "检查更新失败": "Update check failed",
+  "正在检查更新": "Checking for updates",
+  "暂时无法完成更新检查。当前版本可正常使用。": "Could not check for updates. You can keep using the current version.",
+  "已自动重试 3 次，检查仍失败。未开始下载或安装。": "The check failed after 3 automatic retries. No download or installation has started.",
+  "正在检查更新，失败时会自动重试。可关闭窗口继续使用。": "Checking for updates with automatic retries. You can close this window and continue working.",
+  "启动 8 秒后检查一次；失败后最多重试 3 次。": "Checks once 8 seconds after startup, with up to 3 retries on failure.",
+  "查看检查结果": "View check result",
   "提交结果尚未确认，请先查看发布记录。": "The submission result is unconfirmed. Check the release history first.",
   "文件忽略操作尚未完成，请重试或本次跳过。": "File exclusions are incomplete. Retry or skip them for this submission.",
   "请使用本机生成操作。": "Use the local build action.",

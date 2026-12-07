@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { tr } from '@/i18n'
 import { getAppVersion, openProjectReleases } from '@/tauri/window'
+import CopyErrorButton from './CopyErrorButton.vue'
 import { appUpdate as update, installedUpdateCopy, dismissAppUpdate, downloadAppUpdate, stageAppUpdate, installAppUpdate, planAppUpdate, cancelAppUpdatePlan, cancelScheduledUpdate, retryUpdateRestore, recheckAppUpdate, checkAppUpdate } from '@/stores/appUpdate'
 
 const currentVersion = ref('')
@@ -22,7 +23,7 @@ async function openReleases() {
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismissAppUpdate() }
   if (event.key !== 'Tab') return
-  const elements = [...dialog.value!.querySelectorAll<HTMLElement>('button:not(:disabled), a, summary')].filter(el => el.getClientRects().length)
+  const elements = [...dialog.value!.querySelectorAll<HTMLElement>('button:not(:disabled), a, summary, textarea:not(:disabled)')].filter(el => el.getClientRects().length)
   const first = elements[0], last = elements[elements.length - 1]
   if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.value)) { event.preventDefault(); last?.focus() }
   else if (!event.shiftKey && (document.activeElement === last || !dialog.value?.contains(document.activeElement) || document.activeElement === dialog.value)) { event.preventDefault(); first?.focus() }
@@ -43,17 +44,25 @@ onUnmounted(() => {
   <div class="update-overlay" @click.self="dismissAppUpdate">
     <section ref="dialog" class="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-title" tabindex="-1">
       <header>
-        <h2 id="update-title">{{ update.phase === 'installed' ? tr(installedUpdateCopy.title) : finished && backendPending && !update.report?.statusError && !update.report?.remaining.length ? tr('后台待更新') : title }}</h2>
+        <h2 id="update-title">{{ update.checkFailed ? tr('检查更新失败') : update.phase === 'checking' ? tr('正在检查更新') : update.phase === 'installed' ? tr(installedUpdateCopy.title) : finished && backendPending && !update.report?.statusError && !update.report?.remaining.length ? tr('后台待更新') : title }}</h2>
         <button class="ghost icon" :aria-label="tr('关闭')" :disabled="busy" @click="dismissAppUpdate">✕</button>
       </header>
-      <p v-if="finished || (update.phase === 'installed' && update.report?.currentVersion)" class="version">
+      <p v-if="(update.checkFailed || update.phase === 'checking') && currentVersion" class="version">{{ tr('当前版本') }} <strong>v{{ currentVersion }}</strong></p>
+      <p v-else-if="finished || (update.phase === 'installed' && update.report?.currentVersion)" class="version">
         {{ tr('当前版本') }} <strong>v{{ actualVersion }}</strong>
         <span v-if="update.report?.backendVersion && update.report.backendVersion !== actualVersion"> · {{ tr('后台版本') }} v{{ update.report.backendVersion }}</span>
         <span v-if="!update.report?.versionActive && update.info"> · {{ tr('本次目标') }} v{{ update.info.version }}</span>
       </p>
       <p v-else-if="update.info" class="version"><span v-if="currentVersion && currentVersion !== update.info.version">v{{ currentVersion }} <span aria-hidden="true">→</span> </span><strong>v{{ update.info.version }}</strong></p>
       <div class="update-body">
-        <div v-if="update.phase === 'downloading'" class="download-status" role="status">
+        <template v-if="update.checkFailed">
+          <p>{{ tr('暂时无法完成更新检查。当前版本可正常使用。') }}</p>
+          <p class="hint">{{ tr('已自动重试 3 次，检查仍失败。未开始下载或安装。') }}</p>
+          <details><summary>{{ tr('错误详情') }}</summary><pre>{{ update.error }}</pre><CopyErrorButton :text="tr('检查更新失败') + '\n' + tr('当前版本') + ': ' + currentVersion + '\n' + tr('已自动重试 3 次，检查仍失败。未开始下载或安装。') + '\n' + update.error" /></details>
+        </template>
+        <p v-else-if="update.phase === 'checking'" role="status">{{ tr('正在检查更新，失败时会自动重试。可关闭窗口继续使用。') }}</p>
+        <p v-else-if="update.phase === 'current'" role="status">{{ tr('已是最新版本') }}</p>
+        <div v-else-if="update.phase === 'downloading'" class="download-status" role="status">
           <div><span>{{ tr('正在后台下载更新') }}</span><span>{{ percent }}%</span></div>
           <progress :value="update.downloaded" :max="update.total || 1" :aria-label="tr('下载进度')"></progress>
         </div>
@@ -80,7 +89,7 @@ onUnmounted(() => {
           <p v-if="update.report?.remaining.length" class="hint">{{ tr('保持现状会结束本次恢复，不启动或停止项目。') }}</p>
         </template>
         <details v-if="update.info?.notes"><summary>{{ tr('更新说明') }}</summary><pre>{{ update.info.notes }}</pre></details>
-        <div v-if="update.error && !update.report?.statusError" class="error" role="alert">
+        <div v-if="update.error && !update.checkFailed && !update.report?.statusError" class="error" role="alert">
           {{ update.error }}
           <button class="link" @click="openReleases">{{ tr('查看版本下载页') }} ↗</button>
           <p v-if="linkError">{{ linkError }} https://github.com/oooing/rundock/releases</p>

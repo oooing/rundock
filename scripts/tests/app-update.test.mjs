@@ -10,8 +10,9 @@ import { renderToString } from '@vue/server-renderer'
 // Execute the production state machine. Only native IPC and timer scheduling are replaced.
 const source = readFileSync(new URL('../../src/stores/appUpdate.ts', import.meta.url), 'utf8')
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
-function store(invoke) {
+function store(invoke, { manualRetries = false } = {}) {
   const exports = {}, timers = new Map()
+  const retryDelays = []
   let nextTimer = 0
   class Channel { onmessage = () => {} }
   const require = id => {
@@ -20,10 +21,19 @@ function store(invoke) {
     return { invoke, Channel }
   }
   new Function('exports', 'require', 'setTimeout', 'clearTimeout', compiled)(exports, require,
-    (callback, delay) => { assert.equal(delay, 1000); const id = nextTimer++; timers.set(id, callback); return id },
+    (callback, delay) => {
+      const id = nextTimer++
+      assert.ok([1000, 10000, 30000, 60000].includes(delay))
+      if (delay !== 1000) {
+        retryDelays.push(delay)
+        if (!manualRetries) { queueMicrotask(callback); return id }
+      }
+      timers.set(id, callback)
+      return id
+    },
     id => timers.delete(id))
   return Object.assign(exports, {
-    timers,
+    timers, retryDelays,
     async tick() {
       assert.equal(timers.size, 1, 'one status poll should be scheduled')
       const [id, callback] = timers.entries().next().value
@@ -60,12 +70,24 @@ function ready(s, phase = 'ready') {
 const dialogSource = readFileSync(new URL('../../src/components/AppUpdateDialog.vue', import.meta.url), 'utf8')
 const dialogScript = compileScript(parse(dialogSource).descriptor, { id: 'app-update-test', inlineTemplate: true }).content
 const dialogCompiled = ts.transpileModule(dialogScript, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+const copySource = readFileSync(new URL('../../src/components/CopyErrorButton.vue', import.meta.url), 'utf8')
+const copyScript = compileScript(parse(copySource).descriptor, { id: 'copy-error-test', inlineTemplate: true }).content
+const copyCompiled = ts.transpileModule(copyScript, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 async function renderDialog(s) {
   const exports = {}
   new Function('exports', 'require', dialogCompiled)(exports, id => {
     if (id === 'vue') return vue
     if (id === '@/i18n') return { tr: key => key }
     if (id === '@/stores/appUpdate') return s
+    if (id === './CopyErrorButton.vue') {
+      const copyExports = {}
+      new Function('exports', 'require', copyCompiled)(copyExports, dependency => {
+        if (dependency === 'vue') return vue
+        assert.equal(dependency, '@/i18n')
+        return { tr: key => key }
+      })
+      return copyExports
+    }
     assert.equal(id, '@/tauri/window')
     return { getAppVersion: async () => '2.0.43', openProjectReleases: async () => {} }
   })
@@ -712,4 +734,77 @@ test('failed background check renders a visible error and retry without a fake v
   assert.match(html, /offline/)
   assert.match(html, /<button class="primary">重新检查<\/button>/)
   assert.doesNotMatch(html, /class="version"|undefined/)
+})
+
+test('background check stays silent through three backoffs and only exposes exhausted failure', async () => {
+  const calls = [], s = store(native(calls, { check_app_update: () => { throw Error('connection timed out') } }), { manualRetries: true })
+  const pending = s.prepareStartupUpdate()
+  await setImmediate()
+  for (let retry = 0; retry < 3; retry++) {
+    assert.equal(s.appUpdate.phase, 'checking')
+    assert.equal(s.appUpdate.error, '')
+    assert.equal(s.appUpdate.info, null)
+    assert.equal(s.appUpdate.checkFailed, false)
+    assert.equal(s.appUpdate.dialogOpen, false)
+    assert.equal(s.appUpdate.checkAttempts, retry + 1)
+    await s.checkAppUpdate()
+    await s.prepareStartupUpdate()
+    assert.equal(commands(calls).filter(cmd => cmd === 'check_app_update').length, retry + 1)
+    await s.tick()
+  }
+  await pending
+  assert.deepEqual(s.retryDelays, [10000, 30000, 60000])
+  assert.equal(s.appUpdate.checkAttempts, 4)
+  assert.equal(s.appUpdate.checkFailed, true)
+  assert.match(s.appUpdate.error, /connection timed out/)
+  assert.equal(s.appUpdate.dialogOpen, false)
+  assert.equal(s.timers.size, 0)
+  assert.ok(!commands(calls).includes('download_app_update'))
+  s.openAppUpdate()
+  assert.equal(s.appUpdate.dialogOpen, true)
+  const html = await renderDialog(s)
+  assert.match(html, /检查更新失败/)
+  assert.match(html, /已自动重试 3 次/)
+  assert.match(html, /复制错误信息/)
+  assert.doesNotMatch(html, /更新未完成|新版可用/)
+})
+
+for (const successAt of [1, 2, 3, 4]) test(`check succeeding at attempt ${successAt} stops retrying`, async () => {
+  let attempts = 0
+  const calls = [], s = store(native(calls, { check_app_update: () => {
+    if (++attempts < successAt) throw Error('offline')
+    return null
+  } }))
+  await s.prepareStartupUpdate()
+  assert.equal(attempts, successAt)
+  assert.equal(s.retryDelays.length, successAt - 1)
+  assert.equal(s.appUpdate.phase, 'current')
+  assert.equal(s.appUpdate.error, '')
+  assert.equal(s.appUpdate.checkFailed, false)
+  assert.equal(s.appUpdate.dialogOpen, false)
+  assert.equal(s.timers.size, 0)
+})
+
+test('manual recheck clears the exhausted error, can be closed, and never reopens automatically', async () => {
+  let offline = true
+  const calls = [], s = store(native(calls, { check_app_update: () => {
+    if (offline) throw Error('offline')
+    return null
+  } }), { manualRetries: true })
+  const failed = s.prepareStartupUpdate()
+  await setImmediate()
+  for (let retry = 0; retry < 3; retry++) await s.tick()
+  await failed
+  s.openAppUpdate()
+  const retrying = s.checkAppUpdate()
+  await setImmediate()
+  assert.equal(s.appUpdate.checkFailed, false)
+  assert.equal(s.appUpdate.error, '')
+  s.dismissAppUpdate()
+  offline = false
+  await s.tick()
+  await retrying
+  assert.equal(s.appUpdate.phase, 'current')
+  assert.equal(s.appUpdate.dialogOpen, false)
+  assert.equal(s.appUpdate.error, '')
 })

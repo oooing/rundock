@@ -20,15 +20,17 @@ const percent = computed(() => update.total ? Math.min(100, Math.floor(update.do
           <span v-else-if="update.phase === 'scheduled'"> · {{ tr('下次启动安装') }}</span>
           <span v-else-if="update.phase === 'installed'"> · {{ tr(installedUpdateCopy.short) }}</span>
         </p>
-        <p v-else-if="isTauri">{{ update.phase === 'current' ? tr('已是最新版本') : tr('启动时自动检查并静默安装') }}</p>
+        <p v-else-if="isTauri">{{ update.phase === 'checking' ? tr('正在检查更新') : update.phase === 'current' ? tr('已是最新版本') : tr('启动 8 秒后检查一次；失败后最多重试 3 次。') }}</p>
         <p v-else>{{ tr('网页版 · 安装更新请使用桌面版') }}</p>
         <p v-if="isTauri && update.phase === 'installed'">{{ tr(installedUpdateCopy.message) }}</p>
       </div>
-      <button v-if="isTauri && update.info" :disabled="update.phase === 'installing'" @click="openAppUpdate">{{ update.phase === 'ready' ? tr('继续安装') : tr('查看更新') }}</button>
+      <button v-if="isTauri && update.checkFailed" @click="openAppUpdate">{{ tr('查看检查结果') }}</button>
+      <button v-else-if="isTauri && update.info" :disabled="update.phase === 'installing'" @click="openAppUpdate">{{ update.phase === 'ready' ? tr('继续安装') : tr('查看更新') }}</button>
       <button v-else-if="isTauri" :disabled="update.phase === 'checking'" @click="checkAppUpdate()">{{ update.phase === 'checking' ? tr('正在检查…') : tr('检查更新') }}</button>
       <a v-else href="https://github.com/oooing/rundock/releases" target="_blank" rel="noopener noreferrer">{{ tr('下载桌面版') }} ↗</a>
     </div>
-    <p v-if="isTauri && update.error" class="update-error" role="alert">{{ tr('更新未完成：') }}{{ update.error }}</p>
+    <p v-if="isTauri && update.checkFailed" class="check-error" role="status">{{ tr('检查更新失败') }}</p>
+    <p v-else-if="isTauri && update.error" class="update-error" role="alert">{{ tr('更新未完成：') }}{{ update.error }}</p>
   </section>
 </template>
 
@@ -43,4 +45,5 @@ p.available { color: var(--green); }
 button, a { flex-shrink: 0; font-size: 12px; }
 a { color: var(--accent-hover); text-decoration: none; }
 .update-error { color: var(--red); overflow-wrap: anywhere; }
+.check-error { color: var(--text-dim); }
 </style>

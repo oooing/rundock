@@ -89,3 +89,56 @@ func TestRestartDetachedServiceBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartDetachedPythonModuleBoundaries(t *testing.T) {
+	a := &store.App{ID: "ours", Cwd: `C:\fixture`, EntryScript: `C:\fixture\start.ps1`}
+	base := []recovery.Process{
+		{PID: 100, ParentPID: 90, Created: "1000", Executable: `C:\fixture\.venv\Scripts\python.exe`, CommandLine: `C:\fixture\.venv\Scripts\python.exe -m cangxia`},
+		{PID: 101, ParentPID: 100, Created: "1100", Executable: `C:\Python313\python.exe`, CommandLine: `C:\fixture\.venv\Scripts\python.exe -m cangxia`},
+	}
+	cases := []struct {
+		name   string
+		mutate func(*recovery.RuntimeSnapshot)
+		code   string
+	}{
+		{"detached venv redirector and worker", nil, ""},
+		{"live launching terminal", func(s *recovery.RuntimeSnapshot) {
+			s.Processes = append(s.Processes, recovery.Process{PID: 90, Created: "900", Executable: `C:\Windows\System32\cmd.exe`})
+		}, "active_launcher"},
+		{"unreadable launcher", func(s *recovery.RuntimeSnapshot) {
+			s.Processes = append(s.Processes, recovery.Process{PID: 90})
+		}, "active_launcher"},
+		{"global interpreter cannot own a module by name", func(s *recovery.RuntimeSnapshot) {
+			s.Processes[0].Executable = `C:\Python313\python.exe`
+		}, "unverified_entry"},
+		{"missing worker identity", func(s *recovery.RuntimeSnapshot) {
+			s.Processes[1].Created = ""
+		}, "unverified_entry"},
+		{"foreign child script", func(s *recovery.RuntimeSnapshot) {
+			s.Processes[1].CommandLine = `C:\Python313\python.exe C:\other\server.py`
+		}, "shared_child"},
+		{"another managed owner", func(s *recovery.RuntimeSnapshot) {
+			s.ManagedRoots = []recovery.ProcessOwner{{AppID: "other", PID: 100, Created: "1000"}}
+		}, "unverified_entry"},
+		{"no listener", func(s *recovery.RuntimeSnapshot) { s.Listeners = nil }, "unverified_entry"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := recovery.RuntimeSnapshot{Processes: append([]recovery.Process{}, base...), Listeners: []probe.PortListener{{PID: 101, Port: 18331}}}
+			if tc.mutate != nil {
+				tc.mutate(&snap)
+			}
+			targets, err := restartTree(a, snap, 999)
+			if tc.code == "" {
+				if err != nil || len(targets) != 2 || targets[0].PID != 100 {
+					t.Fatalf("%v %v", targets, err)
+				}
+				return
+			}
+			var block *restartBlock
+			if !errors.As(err, &block) || block.Code != tc.code {
+				t.Fatalf("want %s, got %v", tc.code, err)
+			}
+		})
+	}
+}

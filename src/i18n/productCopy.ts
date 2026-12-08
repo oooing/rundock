@@ -793,7 +793,7 @@ export const detailCopy: Record<string, CopyPair> = {
   '已自动查找项目的构建方式，保存后即可重复使用。': ['已找到建议的生成方式，保存后可重复使用。', 'Suggested build methods found. Save them for future releases.'],
   '这是重新识别的草稿。保存会替换现有配置；自定义构建方式请保留，或取消修改。': ['这是新识别的草稿，保存会替换原设置。请核对自定义内容后再保存。', 'Saving this newly detected draft replaces existing settings. Review custom settings first.'],
   'GitHub 发布已完成；服务器同步尚未确认，请查看下方状态。': ['GitHub 发布已完成，服务器更新尚未确认，请查看下方状态。', 'Published on GitHub. The server update is unconfirmed; see its status below.'],
-  '项目在外部启动，当前仅监测；可点击重启核验进程归属，确认后重新启动。': ['项目从其他地方启动。点击“重启”查看可用方案。', 'Started outside RunDock. Choose Restart to view available options.'],
+  '项目在外部启动，当前仅监测；可点击重启核验进程归属，确认后重新启动。': ['项目正在运行，当前仅监测。点击“重启”查看接管方案。', 'The project is running and monitored only. Choose Restart to review takeover options.'],
   '正在核验进程归属和执行中的任务…': ['正在检查运行情况…', 'Checking active processes and tasks…'],
   '确认信息已过期。更新后需再次确认，才会执行操作。': ['方案已过期，请更新后重新确认。', 'This plan expired. Refresh it and confirm again.'],
   '启动器正在重启 RunDock，等待后台重新连接…': ['软件正在重启，等待重新连接…', 'RunDock is restarting. Waiting to reconnect…'],

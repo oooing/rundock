@@ -25,6 +25,10 @@ import (
 func TestExternalTakeoverFixture(t *testing.T) {
 	if os.Getenv("RUNDOCK_TAKEOVER_HELPER") == "1" {
 		cmd := exec.Command(os.Getenv("RUNDOCK_TAKEOVER_NODE"), os.Getenv("RUNDOCK_TAKEOVER_SCRIPT"))
+		if os.Getenv("RUNDOCK_TAKEOVER_PYTHON") != "" {
+			cmd = exec.Command(os.Getenv("RUNDOCK_TAKEOVER_PYTHON"), "-m", "fixture_service")
+			cmd.Dir = filepath.Dir(os.Getenv("RUNDOCK_TAKEOVER_SCRIPT"))
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 		if err := cmd.Start(); err != nil {
 			os.Exit(2)
@@ -40,14 +44,32 @@ func TestExternalTakeoverFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	script := filepath.Join(dir, "server.js")
+	script := filepath.Join(dir, "server.cjs")
 	info := filepath.Join(dir, "server.json")
-	source := `const fs=require('fs'),http=require('http');const server=http.createServer((q,r)=>r.end('fixture'));server.listen(0,'127.0.0.1',()=>fs.writeFileSync(__filename.replace('.js','.json'),JSON.stringify({pid:process.pid,port:server.address().port})));`
+	source := `const fs=require('fs'),http=require('http');const server=http.createServer((q,r)=>r.end('fixture'));server.listen(0,'127.0.0.1',()=>fs.writeFileSync(__filename.replace('.cjs','.json'),JSON.stringify({pid:process.pid,port:server.address().port})));`
 	if err = os.WriteFile(script, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
+	python := ""
+	if basePython := os.Getenv("RUNDOCK_TAKEOVER_BASE_PYTHON"); basePython != "" {
+		// A real venv reproduces Windows' redirector -> base interpreter pair.
+		venv := exec.Command(basePython, "-m", "venv", "--without-pip", filepath.Join(dir, ".venv"))
+		venv.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		if out, e := venv.CombinedOutput(); e != nil {
+			t.Fatalf("venv: %v %s", e, out)
+		}
+		python = filepath.Join(dir, ".venv", "Scripts", "python.exe")
+		module := `import http.server, json, os, pathlib
+server = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)
+pathlib.Path(__file__).with_name('server.json').write_text(json.dumps({'pid': os.getpid(), 'port': server.server_port}))
+server.serve_forever()
+`
+		if err = os.WriteFile(filepath.Join(dir, "fixture_service.py"), []byte(module), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	helper := exec.Command(os.Args[0], "-test.run=^TestExternalTakeoverFixture$")
-	helper.Env = append(os.Environ(), "RUNDOCK_TAKEOVER_HELPER=1", "RUNDOCK_TAKEOVER_NODE="+node, "RUNDOCK_TAKEOVER_SCRIPT="+script)
+	helper.Env = append(os.Environ(), "RUNDOCK_TAKEOVER_HELPER=1", "RUNDOCK_TAKEOVER_NODE="+node, "RUNDOCK_TAKEOVER_SCRIPT="+script, "RUNDOCK_TAKEOVER_PYTHON="+python)
 	helper.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if out, e := helper.CombinedOutput(); e != nil {
 		t.Fatalf("helper: %v %s", e, out)
@@ -98,7 +120,7 @@ func TestExternalTakeoverFixture(t *testing.T) {
 		}
 	}()
 	sentinelDir := t.TempDir()
-	sentinelScript := filepath.Join(sentinelDir, "sentinel.js")
+	sentinelScript := filepath.Join(sentinelDir, "sentinel.cjs")
 	os.WriteFile(sentinelScript, []byte(source), 0600)
 	sentinel := exec.Command(node, sentinelScript)
 	sentinel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
@@ -110,7 +132,11 @@ func TestExternalTakeoverFixture(t *testing.T) {
 	s := restartTestServer(t)
 	s.Registry.Register(adapter.BatchAdapter{})
 	entry := filepath.Join(dir, "start.cmd")
-	os.WriteFile(entry, []byte(fmt.Sprintf("@echo off\r\n\"%s\" \"%s\"\r\n", node, script)), 0600)
+	launch := fmt.Sprintf("@echo off\r\n\"%s\" \"%s\"\r\n", node, script)
+	if python != "" {
+		launch = fmt.Sprintf("@echo off\r\ncd /d \"%s\"\r\n\"%s\" -m fixture_service\r\n", dir, python)
+	}
+	os.WriteFile(entry, []byte(launch), 0600)
 	cand, err := importer.Import(entry, s.Registry)
 	if err != nil {
 		t.Fatal(err)

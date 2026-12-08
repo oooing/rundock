@@ -109,6 +109,13 @@ func OpenRestartGroup(processes []Process) (func() error, func(), error) {
 				continue
 			}
 			if err := windows.TerminateProcess(h, 1); err != nil {
+				// A parent's exit can also end its children between our zero-time
+				// check and TerminateProcess. The verified handle still identifies
+				// the original process: only treat the error as success after it
+				// signals exit, never by looking up the PID again.
+				if status, waitErr := windows.WaitForSingleObject(h, 3000); waitErr == nil && status == windows.WAIT_OBJECT_0 {
+					continue
+				}
 				return fmt.Errorf("关闭 PID %d 失败，已停止的进程不会自动恢复：%w", processes[i].PID, err)
 			}
 			if status, err := windows.WaitForSingleObject(h, 3000); err != nil || status != windows.WAIT_OBJECT_0 {

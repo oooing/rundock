@@ -8,13 +8,50 @@ import (
 
 // DirectWorkerEntry is deliberately narrower than observation ownership. A
 // project path passed as data to an editor, shell, eval or shared tool cannot
-// authorize closing that process. Only an explicit worker script is accepted.
+// authorize closing that process. Accept an explicit worker script, or module
+// execution by an interpreter physically inside the project. A global Python
+// interpreter mentioning a project or module is not sufficient evidence.
 func DirectWorkerEntry(p Process, root string) string {
-	entry := directWorkerScript(p)
-	if entry == "" || !Inside(root, entry) || SameProject(root, filepath.Dir(root)) {
+	if SameProject(root, filepath.Dir(root)) {
 		return ""
 	}
-	return entry
+	entry := directWorkerScript(p)
+	if entry != "" && Inside(root, entry) {
+		return entry
+	}
+	if p.PID <= 4 || p.Created == "" || !Inside(root, p.Executable) {
+		return ""
+	}
+	name := strings.ToLower(filepath.Base(p.Executable))
+	if name != "python.exe" && name != "pythonw.exe" {
+		return ""
+	}
+	args := commandArgs(p.CommandLine)
+	if len(args) < 3 || !samePath(args[0], p.Executable) {
+		return ""
+	}
+	i := 1
+	if args[i] == "-u" {
+		i++
+	}
+	if i+1 >= len(args) || args[i] != "-m" {
+		return ""
+	}
+	module := args[i+1]
+	for _, part := range strings.Split(module, ".") {
+		if part == "" {
+			return ""
+		}
+		for index, char := range part {
+			if char != '_' && !(char >= 'a' && char <= 'z') && !(char >= 'A' && char <= 'Z') && !(index > 0 && char >= '0' && char <= '9') {
+				return ""
+			}
+		}
+	}
+	// Report the known executable and module, not an assumed module file path.
+	// Windows venv redirectors spawn a base-interpreter child; restartTree must
+	// still validate the full descendant tree and the detached parent's identity.
+	return p.Executable + " -m " + module
 }
 
 func directWorkerScript(p Process) string {

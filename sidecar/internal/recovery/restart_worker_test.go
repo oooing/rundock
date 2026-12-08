@@ -17,6 +17,15 @@ func TestDirectWorkerEntryRejectsPathMentions(t *testing.T) {
 		{`C:\tools\node.exe`, `node server.js`, false},
 		{`C:\tools\node.exe`, `node C:\project-other\server.js`, false},
 		{`C:\tools\python.exe`, `python -m C:\project\server.py`, false},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\project\.venv\Scripts\python.exe -m cangxia`, true},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\project\.venv\Scripts\python.exe -u -m cangxia.server --port 3333`, true},
+		{`C:\tools\python.exe`, `C:\project\.venv\Scripts\python.exe -m cangxia`, false},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\tools\python.exe -m cangxia`, false},
+		{`C:\project-other\.venv\Scripts\python.exe`, `C:\project-other\.venv\Scripts\python.exe -m cangxia`, false},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\project\.venv\Scripts\python.exe -c pass -m cangxia`, false},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\project\.venv\Scripts\python.exe -m C:\project\server.py`, false},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\project\.venv\Scripts\python.exe -m ..cangxia`, false},
+		{`C:\project\.venv\Scripts\python.exe`, `C:\project\.venv\Scripts\python.exe -m`, false},
 		{`C:\tools\editor.exe`, `editor C:\project\server.js`, false},
 	} {
 		p := Process{PID: 100, Created: "1000", Executable: tc.exe, CommandLine: tc.line}

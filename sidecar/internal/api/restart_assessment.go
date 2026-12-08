@@ -43,8 +43,9 @@ func selectRestartRoot(a *store.App, snap recovery.RuntimeSnapshot, byPID map[in
 	if len(roots) > 1 {
 		return recovery.Process{}, blockedRestart("multiple_launches", "发现多个启动实例，无法确定要重启哪一个。", "请在各自的终端或开发工具中停止多余实例，再点击“重新检查”。")
 	}
-	// Recover an orphaned worker only when its actual script lies in this
-	// project. Never promote a PID solely because it listens on a project port.
+	// Recover an orphaned worker only with a project-local script or a
+	// project-local Python interpreter executing a module. Never promote a PID
+	// solely because it listens on a project port.
 	owned := recovery.OwnedProcesses(a, snap)
 	parentAlive := false
 	for _, p := range snap.Processes {

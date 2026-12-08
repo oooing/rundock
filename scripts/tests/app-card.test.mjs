@@ -23,6 +23,7 @@ test('failed card has a direct icon button for this project log, outside collaps
     '@/stores/apps': { useAppsStore: () => ({ operationBusy: {}, load() {} }) },
     '@/api/http': { api: { startupIssue: async () => ({ code: 'port_in_use', ports: [3000], conflicts: [], canRecover: true }) } },
   }
+  common['@/stores/appUpdate'] = compile(read('src/stores/appUpdate.ts'), { vue, '@tauri-apps/api/core': {} })
   const icon = { default: { props: ['name'], setup: p => () => vue.h('svg', { 'data-icon': p.name }) } }
   const notice = parse(read('src/components/AppStartupNotice.vue')).descriptor
   const noticeComponent = compile(compileScript(notice, { id: 'startup-notice-test', inlineTemplate: true }).content, {
@@ -129,5 +130,29 @@ test('failed card has a direct icon button for this project log, outside collaps
       assert.ok(current.some(el => el.props.class === 'runtime-notice'))
       assert.ok(current.some(el => el.type === 'button' && el.props['aria-label'] === '查看日志'))
     }
+
+    fixture.runtimeCheck = { state: 'running' }
+    for (const status of ['stopped', 'starting', 'running']) {
+      fixture.status = status
+      fixture.updateRecovery = { pending: true, message: '更新后自动恢复中，确认结果后即可操作' }
+      await vue.nextTick()
+      const current = all(root)
+      assert.equal(current.find(el => el.type === 'article').props['aria-busy'], true)
+      const action = current.find(el => el.props.class === 'recovery-action')
+      assert.notEqual(action.props.disabled, undefined)
+      assert.ok(all(action).some(el => el.text === (status === 'stopped' ? '等待恢复' : '正在恢复，等待结果')))
+      assert.ok(!current.some(el => el.props.class === 'runtime-notice'), 'hide contradictory external restart instruction')
+      const log = current.find(el => el.props['aria-label'] === '查看日志')
+      assert.ok(!log.props.disabled)
+      for (let parent = log.parent; parent; parent = parent.parent) assert.ok(!parent.props.disabled, 'logs remain usable')
+      assert.ok(!current.filter(el => el.type === 'button').some(el => ['启动', '停止', '重启'].includes(all(el).map(n => n.text).join('').trim())))
+    }
+    fixture.updateRecovery = { pending: false, message: '启动超过 60 秒仍未就绪' }
+    await vue.nextTick()
+    assert.match(all(root).map(el => el.text).join(' '), /恢复未完成.*启动超过 60 秒仍未就绪/)
+    assert.ok(!all(root).some(el => el.props.class === 'recovery-action'))
+    fixture.updateRecovery = null
+    await vue.nextTick()
+    assert.ok(!all(root).some(el => String(el.props.class).includes('recovery-notice')))
   } finally { app.unmount();globalThis.document=documentBefore;globalThis.window=windowBefore }
 })

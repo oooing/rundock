@@ -60,6 +60,7 @@ export interface StartupDiscovery {
 
 /** App 视图（GET /api/apps 返回，含运行态） */
 export interface AppView {
+  updateRecovery?: { pending: boolean; message: string } | null
  accessLinks?: AccessLink[]
   /** Read-only, local artwork endpoint; absent on older backends. */
   iconUrl?: string

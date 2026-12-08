@@ -71,6 +71,9 @@ func (s *Server) handleResolvePorts(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	var body struct {
 		ConfirmationToken string `json:"confirmationToken"`
 	}

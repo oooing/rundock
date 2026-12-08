@@ -5,6 +5,7 @@ import { ref } from 'vue'
 import { api } from '@/api/http'
 import { wsClient } from '@/api/ws'
 import { pickNextCardColor } from '@/utils/cardColors'
+import { projectRecovery } from '@/stores/appUpdate'
 import type {
   AppView,
   CreateAppBody,
@@ -30,6 +31,17 @@ export const useAppsStore = defineStore('apps', () => {
   const loading = ref(true)
   const error = ref('')
   const operationBusy = ref<Record<string, boolean>>({})
+
+  function assertNotRecovering(id: string) {
+    const app = apps.value.find(app => app.id === id)
+    if (app && projectRecovery(app)?.pending) throw new Error(tr('项目正在自动恢复，请等待结果后再操作'))
+  }
+
+  async function refreshRecovering() {
+    // The journal may change without a process event (e.g. readiness timeout).
+    // Keep the previous lock on network errors; elapsed time is not a result.
+    await Promise.allSettled(apps.value.filter(app => projectRecovery(app)).map(app => refreshRuntime(app.id)))
+  }
 
   // 实时日志缓冲（按 appId），日志抽屉订阅
   const liveLogs = ref<Record<string, import('@/types').LogEntry[]>>({})
@@ -80,6 +92,7 @@ export const useAppsStore = defineStore('apps', () => {
    * confirmedScriptHash：用户确认风险后回带，让后端校验哈希是否仍匹配。
    */
   async function start(id: string, confirmedScriptHash?: string): Promise<StartResult> {
+    assertNotRecovering(id)
     if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
     operationBusy.value[id] = true
     try {
@@ -97,6 +110,7 @@ export const useAppsStore = defineStore('apps', () => {
     } finally { delete operationBusy.value[id] }
   }
   async function stop(id: string) {
+    assertNotRecovering(id)
     if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
     operationBusy.value[id] = true
     const prev = apps.value.find(a => a.id === id)?.status
@@ -116,6 +130,7 @@ export const useAppsStore = defineStore('apps', () => {
    * confirmedScriptHash：用户确认风险后回带。
    */
   async function restart(id: string, confirmedScriptHash?: string): Promise<StartResult> {
+    assertNotRecovering(id)
     if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
     operationBusy.value[id] = true
     const prev = apps.value.find(a => a.id === id)?.status
@@ -300,7 +315,7 @@ export const useAppsStore = defineStore('apps', () => {
   }
 
   return {
-    apps, loading, error, liveLogs, operationBusy, checkRuntime,
+    apps, loading, error, liveLogs, operationBusy, checkRuntime, refreshRecovering,
     load, importRaw, createFromCandidate, start, stop, restart, resumeAfterConfirm, remove, rename, openURL, openDir, update, moveToGroup, setCardColor, reorderCards,
     setServiceRole, reidentifyService,
     patch, bindWS, clearLiveLogs,

@@ -1,5 +1,6 @@
 import { computed, reactive } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
+import type { AppView } from '@/types'
 
 export type AppUpdateInfo = { version: string; notes: string; url: string; size: number; installedLocally?: boolean }
 export type UpdateProject = { id: string; name: string; runId: string; configHash: string; temporaryPort?: number }
@@ -13,6 +14,16 @@ export const appUpdate = reactive({
   checkFailed: false, checkAttempts: 0,
   plan: null as UpdatePlan | null, report: null as UpdateReport | null,
 })
+// Native intent locks all affected cards synchronously, before the first HTTP
+// snapshot. The backend projection also works on page reload and in the Web UI.
+export function projectRecovery(app: Pick<AppView, 'id' | 'updateRecovery'>) {
+  const pending = appUpdate.phase === 'installing' ? appUpdate.plan?.projects
+    : appUpdate.phase === 'restoring' ? appUpdate.report?.remaining : undefined
+  if (pending?.some(project => project.id === app.id)) {
+    return { pending: true, message: '更新后自动恢复中，确认结果后即可操作' }
+  }
+  return app.updateRecovery || null
+}
 // One explanation for the sidebar, settings and dialog. Installed files do not
 // imply that the retained backend has switched versions.
 export const installedUpdateCopy = computed(() => {
@@ -74,8 +85,11 @@ export function refreshUpdateStatus({ background = false }: UpdateOptions = {}):
       if (revision !== statusRevision) return false
       if (!report) {
         // A verified obsolete result can be archived by the native layer.
-        if (hasInstalledRecord() || appUpdate.phase === 'finished') {
+        // Native reconciliation can archive a completed restore before the UI
+        // ever observes its intermediate finished report.
+        if (hasInstalledRecord() || ['restoring', 'finished'].includes(appUpdate.phase)) {
           appUpdate.report = null; appUpdate.info = null; appUpdate.error = ''
+          appUpdate.plan = null
           appUpdate.phase = 'current'
         }
         return false

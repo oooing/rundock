@@ -170,6 +170,7 @@ func appView(a *store.App, s *Server) map[string]any {
 		}
 	}
 	s.applyWebEntries(a, row)
+	row["updateRecovery"] = s.updateRecovery(a.ID)
 	return row
 }
 
@@ -206,6 +207,9 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	if r.Context().Err() != nil {
 		return
 	}
@@ -237,6 +241,9 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -265,6 +272,9 @@ func (s *Server) handleStopAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, "") {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -279,6 +289,9 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return

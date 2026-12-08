@@ -332,6 +332,13 @@ function cancelPending() {
 }
 
 let startupUpdateTimer: ReturnType<typeof setTimeout> | undefined
+let recoveryTimer: ReturnType<typeof setTimeout> | undefined
+let recoveryPolling = false
+async function pollProjectRecovery() {
+  if (!recoveryPolling) return
+  await apps.refreshRecovering()
+  if (recoveryPolling) recoveryTimer = setTimeout(pollProjectRecovery, 1000)
+}
 let initialProjectsRequested = false
 watch(() => conn.sidecarReady, (ready) => {
   if (!ready || initialProjectsRequested) return
@@ -343,6 +350,8 @@ watch(() => conn.sidecarReady, (ready) => {
 }, { immediate: true })
 
 onMounted(async () => {
+  recoveryPolling = true
+  void pollProjectRecovery()
   if (isTauriShell && import.meta.env.PROD) {
     startupUpdateTimer = setTimeout(() => { void prepareStartupUpdate() }, 8000)
   }
@@ -381,6 +390,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  recoveryPolling = false
+  clearTimeout(recoveryTimer)
   clearTimeout(startupUpdateTimer)
   unlistenFileDragDrop?.()
   unlistenFileDragDrop = null

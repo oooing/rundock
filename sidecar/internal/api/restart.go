@@ -255,6 +255,9 @@ func (s *Server) handleRestartPlan(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	v, _, fingerprint, err := s.restartEvidence(ctx, id)
@@ -307,6 +310,9 @@ func (s *Server) handleRestartConfirm(w http.ResponseWriter, r *http.Request, id
 			s.startupMu.Unlock()
 		}
 	}()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	var body struct {
 		ConfirmationToken string `json:"confirmationToken"`
 	}

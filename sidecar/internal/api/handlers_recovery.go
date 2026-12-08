@@ -185,6 +185,9 @@ func (s *Server) handleRecoverPorts(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	var body struct {
 		Fingerprint string `json:"fingerprint"`
 	}

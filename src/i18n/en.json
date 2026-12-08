@@ -1857,5 +1857,13 @@
   "将访问入口合并到已有项目": "Merge links into existing project",
   "名称": "Name",
   "编辑": "Edit",
-  "端口绑定被系统拒绝": "Port binding denied by the system"
+  "端口绑定被系统拒绝": "Port binding denied by the system",
+  "正在核对项目恢复结果，可关闭窗口继续使用。": "Checking project recovery results. You can close this window and keep working.",
+  "等待恢复": "Waiting to restore",
+  "正在恢复，等待结果": "Restoring, awaiting result",
+  "恢复未完成": "Restore incomplete",
+  "更新后自动恢复中，确认结果后即可操作": "Restoring after the update. Controls will be available once the result is confirmed.",
+  "项目正在自动恢复，请等待结果后再操作": "This project is being restored. Wait for the result before continuing.",
+  "暂时无法读取恢复进度，正在等待确认": "Unable to read restore progress. Waiting for confirmation.",
+  "自动恢复未完成，请查看日志后重试": "Automatic restore did not finish. Check the logs before retrying."
 }

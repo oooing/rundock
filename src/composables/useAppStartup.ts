@@ -1,12 +1,15 @@
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef } from 'vue'
 import { api } from '@/api/http'
 import { useAppsStore } from '@/stores/apps'
+import { projectRecovery } from '@/stores/appUpdate'
 import { tr } from '@/i18n'
 import type { AppView, StartupIssue } from '@/types'
 
 /** Card diagnostics are read-only; closing programs requires the separate confirmation dialog. */
 export function useAppStartup(app: ComputedRef<AppView>) {
   const appsStore = useAppsStore()
+  const recovery = computed(() => projectRecovery(app.value))
+  const recoveryLocked = computed(() => recovery.value?.pending === true)
   const runtimeLocked = computed(() => !!app.value.runtimeCheck && app.value.runtimeCheck.state !== 'clear')
   const startupIssue = ref<StartupIssue | null>(null)
   const checkingIssue = ref(false)
@@ -16,6 +19,9 @@ export function useAppStartup(app: ComputedRef<AppView>) {
   const operationBusy = computed(() => !!appsStore.operationBusy[app.value.id] || resolvingPorts.value)
   const portIssue = computed(() => startupIssue.value?.code === 'port_in_use')
   const statusLabel = computed(() => {
+    if (recoveryLocked.value) return ['starting', 'running', 'degraded'].includes(app.value.status)
+      ? tr('正在恢复，等待结果') : tr('等待恢复')
+    if (recovery.value) return tr('恢复未完成')
     if (app.value.runtimeCheck?.state === 'conflict') return tr('端口被占用')
     if (app.value.runtimeCheck?.state === 'reserved') return tr('系统保留端口')
     if (app.value.restarting) return tr('重启中')
@@ -49,5 +55,5 @@ export function useAppStartup(app: ComputedRef<AppView>) {
     resolvingPorts.value = false
   })
   onBeforeUnmount(() => { disposed = true; issueRequest++ })
-  return { runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel }
+  return { recovery, recoveryLocked, runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel }
 }

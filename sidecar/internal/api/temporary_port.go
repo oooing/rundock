@@ -121,6 +121,9 @@ func (s *Server) handleTemporaryPortStart(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer s.startupMu.Unlock()
+	if s.rejectUpdateRecovery(w, id) {
+		return
+	}
 	var body struct {
 		ConfirmationToken string `json:"confirmationToken"`
 	}

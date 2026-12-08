@@ -73,6 +73,11 @@ onUnmounted(() => {
           <p v-if="installedUpdateCopy.hint" class="hint">{{ tr(installedUpdateCopy.hint) }}</p>
         </template>
         <p v-else-if="installing" role="status">{{ tr('正在启用新版，完成后尝试重新启动项目。') }}</p>
+        <template v-else-if="update.phase === 'restoring'">
+          <p role="status">{{ tr('正在核对项目恢复结果，可关闭窗口继续使用。') }}</p>
+          <ul v-if="update.report?.remaining.length" class="project-list"><li v-for="project in update.report.remaining" :key="project.id">{{ project.name }}</li></ul>
+          <ul v-if="update.report?.failures.length" class="project-list error"><li v-for="failure in update.report.failures" :key="failure">{{ failure }}</li></ul>
+        </template>
         <template v-else-if="update.phase === 'confirming'">
           <p>{{ tr('将停止以下项目，超时会结束其进程。请先保存工作，调试会话不会保留。') }}</p>
           <ul class="project-list"><li v-for="project in update.plan?.projects" :key="project.id">{{ project.name }}</li></ul>

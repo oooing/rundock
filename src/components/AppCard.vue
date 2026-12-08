@@ -36,7 +36,7 @@ const a = computed(() => props.app)
 const logoURL = computed(() => a.value.iconUrl ? `${getBaseURL()}${a.value.iconUrl}` : undefined)
 const handleOnTitle = computed(() => cardHandlePosition.value === 'top-left')
 const appsStore = useAppsStore()
-const { runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel } = useAppStartup(a)
+const { recovery, recoveryLocked, runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel } = useAppStartup(a)
 const portDialog = ref<InstanceType<typeof PortResolutionDialog> | null>(null)
 const restartDialog = ref<InstanceType<typeof RestartDialog> | null>(null)
 const canInspectConflict = computed(() => ['conflict', 'reserved'].includes(a.value.runtimeCheck?.state || '') || (!runtimeLocked.value && a.value.status === 'failed' && portIssue.value))
@@ -229,7 +229,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 </script>
 
 <template>
-  <article ref="cardElement" class="card card-motion" :class="['s-' + a.status, 'design-' + cardDesign, 'handle-' + cardHandlePosition]" :data-motion="a.status === 'running' && !a.restarting ? runningEffect : 'none'" :style="cardStyle" :aria-busy="a.restarting || a.status === 'starting' || undefined" @keydown="onEscape">
+  <article ref="cardElement" class="card card-motion" :class="['s-' + (recoveryLocked ? 'starting' : a.status), 'design-' + cardDesign, 'handle-' + cardHandlePosition]" :data-motion="a.status === 'running' && !a.restarting && !recoveryLocked ? runningEffect : 'none'" :style="cardStyle" :aria-busy="recoveryLocked || a.restarting || a.status === 'starting' || undefined" @keydown="onEscape">
     <div v-if="cardDesign === 'watermark'" class="project-decoration" aria-hidden="true"><ProjectLogo :src="logoURL" variant="watermark" /></div>
     <span v-if="(a.status === 'starting' || a.restarting) && startingEffect !== 'none'" class="startup-wake" aria-hidden="true"></span>
     <header class="head">
@@ -243,7 +243,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         <button v-if="cloudAlerts?.length" class="build-alert-badge" :class="{ failed: buildFailures.length }" :aria-label="tr('查看 {0} 的构建提醒（{1}）', [a.name, cloudAlerts.length])" :title="tr('点击查看失败版本和构建详情')" aria-haspopup="dialog" @click.stop="emit('cloud-details', a.id)"><UiIcon name="alert-circle" :size="13" /><span>{{ buildBadge }}</span><span v-if="cloudAlerts.length > 1" class="build-alert-count">{{ cloudAlerts.length }}</span></button>
       </div>
       <div class="identity-row">
-        <span class="badge" :class="a.restarting ? 'starting' : a.status" role="status"><StartupIndicator v-if="a.status === 'starting' || a.restarting" :effect="startingEffect" /><span v-else class="dot"></span>{{ statusLabel }}</span>
+        <span class="badge" :class="recoveryLocked || a.restarting ? 'starting' : recovery ? 'failed' : a.status" role="status"><StartupIndicator v-if="recoveryLocked || a.status === 'starting' || a.restarting" :effect="startingEffect" /><span v-else class="dot"></span>{{ statusLabel }}</span>
         <span class="group-row">{{ groups.find(group => group.id === a.groupId)?.name || tr('未分组') }}</span>
       </div>
     </header>
@@ -283,12 +283,18 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         <span class="k">{{ tr('启动脚本') }}</span>
         <span class="v mono ellipsis">{{ a.entryScript }}</span>
       </div>
-      <AppStartupNotice :app="a" :locked="runtimeLocked" :issue="startupIssue" :checking="checkingIssue" @log="emit('log', a.id)" />
+      <div v-if="recovery" class="recovery-notice" :class="{ failed: !recoveryLocked }" role="status">
+        <UiIcon :name="recoveryLocked ? 'refresh' : 'alert-circle'" :size="16" />
+        <span>{{ tr(recovery.message) }}</span>
+        <button v-if="!recoveryLocked" class="ghost" @click="emit('log', a.id)">{{ tr('查看日志') }}</button>
+      </div>
+      <AppStartupNotice v-else :app="a" :locked="runtimeLocked" :issue="startupIssue" :checking="checkingIssue" @log="emit('log', a.id)" />
     </div>
 
     <fieldset class="actions" :disabled="operationBusy">
       <div class="run-actions">
-        <button v-if="canInspectConflict" :disabled="checkingIssue" aria-haspopup="dialog" @click="portDialog?.open()">{{ tr(a.runtimeCheck?.state === 'reserved' ? '处理端口问题' : '处理端口占用') }}</button>
+        <button v-if="recoveryLocked" class="recovery-action" disabled><UiIcon name="refresh" :size="14" />{{ statusLabel }}</button>
+        <button v-else-if="canInspectConflict" :disabled="checkingIssue" aria-haspopup="dialog" @click="portDialog?.open()">{{ tr(a.runtimeCheck?.state === 'reserved' ? '处理端口问题' : '处理端口占用') }}</button>
         <button v-else-if="runtimeLocked && (a.runtimeCheck?.state === 'running' || isActive)" aria-haspopup="dialog" @click="restartDialog?.open()"><UiIcon name="refresh" :size="14" />{{ tr('重启') }}</button>
         <template v-else-if="!runtimeLocked && a.restarting">
           <button class="stop-btn" disabled><UiIcon name="square" :size="14" />{{ tr('停止') }}</button>
@@ -299,7 +305,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
           <button :disabled="appsStore.operationBusy?.[a.id]" @click="emit('restart', a.id)"><UiIcon name="refresh" :size="14" />{{ tr('重启') }}</button>
         </template>
         <button v-else-if="!runtimeLocked" class="primary" :disabled="checkingIssue || appsStore.operationBusy?.[a.id]" @click="emit('start', a.id)"><UiIcon :name="a.status === 'failed' ? 'refresh' : 'play'" :size="14" />{{ appsStore.operationBusy?.[a.id] ? tr('正在检查') : a.status === 'failed' ? tr('重新启动') : tr('启动') }}</button>
-        <button class="ghost release-btn" :title="tr('Git 版本发布')" @click="emit('release', a.id)"><UiIcon name="upload" :size="14" />{{ tr('发布') }}</button>
+        <button class="ghost release-btn" :disabled="recoveryLocked" :title="tr('Git 版本发布')" @click="emit('release', a.id)"><UiIcon name="upload" :size="14" />{{ tr('发布') }}</button>
       </div>
       <div class="utility-actions">
         <button class="ghost icon" :title="tr('查看日志')" :aria-label="tr('查看日志')" @click="emit('log', a.id)"><UiIcon name="log" /></button>
@@ -341,7 +347,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
               </label>
               <button v-if="a.cardColor" class="clear-color" @click="clearColor">{{ tr('清除颜色') }}</button>
             </div>
-            <button class="delete-action" @click="closeMenus(true); emit('delete', a.id)"><UiIcon name="trash" :size="15" />{{ tr('删除') }}</button>
+            <button class="delete-action" :disabled="recoveryLocked" @click="closeMenus(true); emit('delete', a.id)"><UiIcon name="trash" :size="15" />{{ tr('删除') }}</button>
           </div>
         </details>
       </div>
@@ -352,6 +358,13 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 </template>
 
 <style scoped>
+.recovery-notice { display: flex; align-items: flex-start; gap: 8px; padding: 10px; border: 1px solid var(--card-border, var(--border)); border-radius: 8px; font-size: 12px; line-height: 1.6; background: color-mix(in srgb, var(--card-fg, var(--accent)) 6%, transparent); }
+.recovery-notice > svg { flex-shrink: 0; margin-top: 2px; }
+.recovery-notice > span { flex: 1; }
+.recovery-notice.failed { color: var(--card-status-amber, var(--amber)); }
+.recovery-notice button { flex-shrink: 0; padding: 0; font-size: inherit; }
+.recovery-action:disabled { opacity: 1; color: var(--card-muted, var(--text-dim)); cursor: wait; }
+
 .menu-group { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; font-size: 12px; border-bottom: 1px solid var(--card-border, var(--border)); }
 .menu-group .group-select:focus-visible { outline: 2px solid var(--card-fg, var(--accent)); outline-offset: 2px; }
 .badge.checking, .badge.unknown { color: var(--card-status-amber, var(--amber)); }

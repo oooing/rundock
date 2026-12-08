@@ -143,6 +143,45 @@ test('finished results refresh on open and poll only while visible; archived res
   assert.equal(s.timers.size, 0)
 })
 
+for (const dialogOpen of [true, false]) test(`archived recovery exits restoring without observing finished (dialog open: ${dialogOpen})`, async () => {
+  const calls = []
+  let value = report('restoring', { projects: [project], remaining: [project] })
+  const s = store(native(calls, { app_update_status: () => value }))
+  await s.refreshUpdateStatus({ background: true })
+  s.appUpdate.dialogOpen = dialogOpen
+  assert.equal(s.appUpdate.phase, 'restoring')
+  const recovering = await renderDialog(s)
+  assert.match(recovering, /正在核对项目恢复结果/)
+  assert.match(recovering, /Project A/)
+  value = null
+  await s.tick()
+  assert.equal(s.appUpdate.phase, 'current')
+  assert.equal(s.appUpdate.report, null)
+  assert.equal(s.appUpdate.info, null)
+  assert.equal(s.appUpdate.error, '')
+  assert.equal(s.appUpdate.dialogOpen, dialogOpen)
+  assert.equal(s.timers.size, 0)
+  const completed = await renderDialog(s)
+  assert.doesNotMatch(completed, /正在恢复项目|正在恢复…|Project A/)
+  assert.match(completed, /已是最新版本/)
+  assert.ok(commands(calls).every(command => command === 'app_update_status'))
+})
+
+test('a failed recovery status read retains recovery and keeps polling rather than claiming success', async () => {
+  let fail = false
+  const s = store(native([], { app_update_status: () => {
+    if (fail) throw Error('status unavailable')
+    return report('restoring', { projects: [project], remaining: [project] })
+  } }))
+  await s.refreshUpdateStatus({ background: true })
+  fail = true
+  await s.tick()
+  assert.equal(s.appUpdate.phase, 'restoring')
+  assert.equal(s.appUpdate.report.remaining.length, 1)
+  assert.match(s.appUpdate.error, /status unavailable/)
+  assert.equal(s.timers.size, 1)
+})
+
 test('unavailable live status cannot display stale project failures or offer recovery', async () => {
   const s = store(native([], { app_update_status: () => report('finished', {
     remaining: [project], failures: ['stale degraded warning'], statusError: '后台暂不可用',

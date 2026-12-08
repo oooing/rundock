@@ -25,6 +25,9 @@ type Store struct {
 
 // Open 打开指定路径的 SQLite 数据库并执行 migrations。
 // Open 会自动创建父目录。busyTimeout 防止并发写时立即失败。
+// DataDir is shared with the desktop's durable update transaction.
+func (s *Store) DataDir() string { return s.dataDir }
+
 func Open(dbPath string) (*Store, error) {
 	// 确保父目录存在
 	if dir := filepath.Dir(dbPath); dir != "" {

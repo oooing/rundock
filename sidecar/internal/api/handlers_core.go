@@ -264,6 +264,11 @@ func (s *Server) handleAppRoot(w http.ResponseWriter, r *http.Request, id string
 			writeError(w, http.StatusBadRequest, "invalid body: "+err.Error())
 			return
 		}
+		if body.EntryScript != nil || body.Cwd != nil || body.AdapterType != nil || body.Cmd != nil || body.Args != nil || body.Env != nil || body.PortHints != nil || body.HealthURL != nil {
+			if s.rejectUpdateRecovery(w, id) {
+				return
+			}
+		}
 		a, err := s.Store.GetApp(id)
 		if err != nil || a == nil {
 			writeError(w, http.StatusNotFound, "app not found")
@@ -321,6 +326,9 @@ func (s *Server) handleAppRoot(w http.ResponseWriter, r *http.Request, id string
 			return
 		}
 		defer s.startupMu.Unlock()
+		if s.rejectUpdateRecovery(w, id) {
+			return
+		}
 		// 运行中先停止
 		if s.Manager.Registry.IsRunning(id) {
 			_ = s.Launcher.Stop(id)

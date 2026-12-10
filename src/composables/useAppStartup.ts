@@ -18,6 +18,15 @@ export function useAppStartup(app: ComputedRef<AppView>) {
   let disposed = false
   const operationBusy = computed(() => !!appsStore.operationBusy[app.value.id] || resolvingPorts.value)
   const portIssue = computed(() => startupIssue.value?.code === 'port_in_use')
+  // The marker follows the same precedence as its label, including recovery
+  // and port checks that can override an older process status.
+  const statusState = computed(() => {
+    if (recoveryLocked.value) return 'starting'
+    if (recovery.value) return 'failed'
+    if (['conflict', 'reserved'].includes(app.value.runtimeCheck?.state || '')) return 'degraded'
+    if (app.value.restarting) return 'starting'
+    return app.value.status
+  })
   const statusLabel = computed(() => {
     if (recoveryLocked.value) return ['starting', 'running', 'degraded'].includes(app.value.status)
       ? tr('正在恢复，等待结果') : tr('等待恢复')
@@ -55,5 +64,5 @@ export function useAppStartup(app: ComputedRef<AppView>) {
     resolvingPorts.value = false
   })
   onBeforeUnmount(() => { disposed = true; issueRequest++ })
-  return { recovery, recoveryLocked, runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel }
+  return { recovery, recoveryLocked, runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel, statusState }
 }

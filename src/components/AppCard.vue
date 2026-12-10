@@ -8,14 +8,12 @@ import UiIcon from '@/components/UiIcon.vue'
 import { CARD_COLOR_PALETTE, getCardVisualStyle, normalizeHexColor } from '@/utils/cardColors'
 import { runningEffect, startingEffect } from '@/stores/motion'
 import { cardDesign, cardHandlePosition } from '@/stores/cardAppearance'
-import StartupIndicator from './StartupIndicator.vue'
 import { cardServices, cardServiceDetails, browserEntry, browserEntryLabel } from '@/utils/cardServices'
 import { useAppStartup } from '@/composables/useAppStartup'
 import AppStartupNotice from './AppStartupNotice.vue'
 import PortResolutionDialog from './PortResolutionDialog.vue'
 import RestartDialog from './RestartDialog.vue'
 import ProjectLogo from './ProjectLogo.vue'
-import ProjectAccessLinks from './ProjectAccessLinks.vue'
 import { getBaseURL } from '@/api/base'
 
 const props = defineProps<{ app: AppView; groups: Group[]; moving?: boolean; cloudAlerts?: CloudBuildStatus[] }>()
@@ -36,7 +34,7 @@ const a = computed(() => props.app)
 const logoURL = computed(() => a.value.iconUrl ? `${getBaseURL()}${a.value.iconUrl}` : undefined)
 const handleOnTitle = computed(() => cardHandlePosition.value === 'top-left')
 const appsStore = useAppsStore()
-const { recovery, recoveryLocked, runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel } = useAppStartup(a)
+const { recovery, recoveryLocked, runtimeLocked, startupIssue, checkingIssue, resolvingPorts, operationBusy, portIssue, statusLabel, statusState } = useAppStartup(a)
 const portDialog = ref<InstanceType<typeof PortResolutionDialog> | null>(null)
 const restartDialog = ref<InstanceType<typeof RestartDialog> | null>(null)
 const canInspectConflict = computed(() => ['conflict', 'reserved'].includes(a.value.runtimeCheck?.state || '') || (!runtimeLocked.value && a.value.status === 'failed' && portIssue.value))
@@ -65,6 +63,35 @@ const roleMenuStyle = ref<Record<string, string>>({})
 const cardElement = ref<HTMLElement | null>(null)
 const manageDetails = ref<HTMLDetailsElement | null>(null)
 const manageSummary = ref<HTMLElement | null>(null)
+const pathCopyState = ref<'idle' | 'copying' | 'copied' | 'failed'>('idle')
+const manualPath = ref<HTMLTextAreaElement | null>(null)
+let pathCopyRevision = 0
+
+function resetPathCopy() {
+  pathCopyRevision++
+  pathCopyState.value = 'idle'
+}
+watch(() => a.value.entryScript, resetPathCopy)
+onBeforeUnmount(resetPathCopy)
+
+async function copyStartupPath() {
+  if (!a.value.entryScript || pathCopyState.value === 'copying') return
+  const revision = ++pathCopyRevision
+  pathCopyState.value = 'copying'
+  try {
+    await navigator.clipboard.writeText(a.value.entryScript)
+    if (revision === pathCopyRevision) pathCopyState.value = 'copied'
+  } catch {
+    if (revision !== pathCopyRevision) return
+    pathCopyState.value = 'failed'
+    await nextTick()
+    if (revision === pathCopyRevision) {
+      manualPath.value?.focus()
+      manualPath.value?.select()
+    }
+  }
+}
+
 const nameInput = ref<HTMLInputElement | null>(null)
 const nameButton = ref<HTMLButtonElement | null>(null)
 let roleTrigger: HTMLButtonElement | null = null
@@ -129,7 +156,10 @@ function onMenuFocusOut(event: FocusEvent) {
 }
 function onManageToggle() {
   if (manageDetails.value?.open) roleMenuOpen.value = null
-  else colorMenuOpen.value = false
+  else {
+    colorMenuOpen.value = false
+    resetPathCopy()
+  }
 }
 function onPageScroll(event: Event) {
   if (roleMenuOpen.value && !cardElement.value?.querySelector('.role-menu')?.contains(event.target as Node)) closeMenus()
@@ -186,8 +216,6 @@ async function cancelRename() {
 const isActive = computed(
   () => ['starting', 'running', 'degraded', 'stopping'].includes(a.value.status)
 )
-// URL 仅在服务运行时才可达；停止/失败时置灰，避免点了浏览器显示无法访问造成"链接坏了"的误会。
-const urlReachable = computed(() => isActive.value)
 
 // 服务健康状态文本
 function healthText(h: string): string {
@@ -201,7 +229,13 @@ function healthText(h: string): string {
 
 const sortedServices = computed(() => cardServices(a.value))
 const serviceDetails = computed(() => cardServiceDetails(a.value))
-const primaryURLInServices = computed(() => sortedServices.value.some(svc => browserEntry(svc) === a.value.lastUrl))
+// Only current services with page evidence can supply the open-page action.
+// Saved shortcuts and lastUrl alone are not proof of a live project page.
+const primaryBrowserURL = computed(() => {
+  if (!['starting', 'running', 'degraded'].includes(a.value.status)) return ''
+  const entries = sortedServices.value.filter(svc => svc.statusScope !== 'auxiliary').map(browserEntry).filter(Boolean)
+  return entries.find(url => url === a.value.lastUrl) || entries[0] || ''
+})
 const serviceState = (svc: ReturnType<typeof cardServices>[number]) => a.value.runtimeCheck?.state === 'running' && svc.source === 'current' ? tr('正在监听') : svc.source === 'current'
   ? healthText(svc.health) : svc.source === 'history' ? tr('上次发现') : tr('配置端口')
 
@@ -229,7 +263,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 </script>
 
 <template>
-  <article ref="cardElement" class="card card-motion" :class="['s-' + (recoveryLocked ? 'starting' : a.status), 'design-' + cardDesign, 'handle-' + cardHandlePosition]" :data-motion="a.status === 'running' && !a.restarting && !recoveryLocked ? runningEffect : 'none'" :style="cardStyle" :aria-busy="recoveryLocked || a.restarting || a.status === 'starting' || undefined" @keydown="onEscape">
+  <article ref="cardElement" class="card card-motion" :class="['s-' + statusState, 'design-' + cardDesign, 'handle-' + cardHandlePosition]" :data-motion="statusState === 'running' ? runningEffect : 'none'" :style="cardStyle" :aria-busy="['starting', 'stopping', 'checking'].includes(statusState) || undefined" @keydown="onEscape">
     <div v-if="cardDesign === 'watermark'" class="project-decoration" aria-hidden="true"><ProjectLogo :src="logoURL" variant="watermark" /></div>
     <span v-if="(a.status === 'starting' || a.restarting) && startingEffect !== 'none'" class="startup-wake" aria-hidden="true"></span>
     <header class="head">
@@ -242,14 +276,18 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         <input v-else ref="nameInput" v-model="nameDraft" class="name-edit" :aria-label="tr('项目名称')" @keydown.enter.prevent="commitRename(true)" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename()" />
         <button v-if="cloudAlerts?.length" class="build-alert-badge" :class="{ failed: buildFailures.length }" :aria-label="tr('查看 {0} 的构建提醒（{1}）', [a.name, cloudAlerts.length])" :title="tr('点击查看失败版本和构建详情')" aria-haspopup="dialog" @click.stop="emit('cloud-details', a.id)"><UiIcon name="alert-circle" :size="13" /><span>{{ buildBadge }}</span><span v-if="cloudAlerts.length > 1" class="build-alert-count">{{ cloudAlerts.length }}</span></button>
       </div>
-      <div class="identity-row">
-        <span class="badge" :class="recoveryLocked || a.restarting ? 'starting' : recovery ? 'failed' : a.status" role="status"><StartupIndicator v-if="recoveryLocked || a.status === 'starting' || a.restarting" :effect="startingEffect" /><span v-else class="dot"></span>{{ statusLabel }}</span>
-        <span class="group-row">{{ groups.find(group => group.id === a.groupId)?.name || tr('未分组') }}</span>
-      </div>
+      <span class="project-status" :class="statusState" role="status">
+        <span class="status-symbol" aria-hidden="true">
+          <UiIcon v-if="statusState === 'failed'" name="close" :size="14" />
+          <UiIcon v-else-if="statusState === 'degraded'" name="alert-circle" :size="14" />
+          <UiIcon v-else-if="statusState === 'unknown'" name="help" :size="14" />
+          <span v-else class="status-dot" :class="{ still: startingEffect === 'none' }"></span>
+        </span>
+        <span class="status-text">{{ statusLabel }}</span>
+      </span>
     </header>
 
     <div class="meta">
-      <div v-if="sortedServices.length" class="services-heading">{{ tr('服务与端口') }}</div>
       <div v-if="sortedServices.length" class="services" :tabindex="sortedServices.length > 2 ? 0 : undefined" role="region" :aria-label="tr('服务与端口')">
         <div v-for="svc in sortedServices" :key="svc.id" class="svc-row">
           <div class="role-wrap" @focusout="onMenuFocusOut">
@@ -273,16 +311,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
           <span class="svc-port mono">:{{ svc.port }}</span>
         </div>
       </div>
-      <div v-if="urlReachable && a.lastUrl && !primaryURLInServices" class="meta-row url">
-        <span class="k">{{ tr('访问地址') }}</span>
-        <a class="v mono" :href="a.lastUrl" :title="a.lastUrl + (urlReachable ? '' : tr('（服务未运行）'))" @click.prevent="emit('open-url', a.id)">{{ a.lastUrl }}</a>
-      </div>
-      <ProjectAccessLinks :app="a" @open="url => openServiceUrl(url)" />
       <p v-if="a.temporaryPort" class="temporary-port-note" role="status">{{ tr('本次临时端口：{0} → {1}（原配置未修改）', [a.temporaryPort.originalPort, a.temporaryPort.port]) }}</p>
-      <div class="meta-row path" :title="a.entryScript">
-        <span class="k">{{ tr('启动脚本') }}</span>
-        <span class="v mono ellipsis">{{ a.entryScript }}</span>
-      </div>
       <div v-if="recovery" class="recovery-notice" :class="{ failed: !recoveryLocked }" role="status">
         <UiIcon :name="recoveryLocked ? 'refresh' : 'alert-circle'" :size="16" />
         <span>{{ tr(recovery.message) }}</span>
@@ -309,7 +338,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
       </div>
       <div class="utility-actions">
         <button class="ghost icon" :title="tr('查看日志')" :aria-label="tr('查看日志')" @click="emit('log', a.id)"><UiIcon name="log" /></button>
-        <button class="ghost icon" :title="urlReachable && a.lastUrl ? tr('打开 URL') : tr('暂无 URL')" :aria-label="tr('打开 URL')" :disabled="!urlReachable || !a.lastUrl" @click="emit('open-url', a.id)"><UiIcon name="external-link" /></button>
+        <button class="ghost icon" :title="primaryBrowserURL ? tr('打开 URL') : tr('暂无 URL')" :aria-label="tr('打开 URL')" :disabled="!primaryBrowserURL" @click="emit('open-url', a.id, primaryBrowserURL)"><UiIcon name="external-link" /></button>
         <button class="ghost icon" :title="tr('打开目录')" :aria-label="tr('打开目录')" @click="emit('open-dir', a.id)"><UiIcon name="folder" /></button>
         <details ref="manageDetails" class="manage" @toggle="onManageToggle" @focusout="onMenuFocusOut">
           <summary ref="manageSummary" :title="tr('更多操作')" :aria-label="tr('更多操作')" :aria-disabled="operationBusy || undefined" @click="operationBusy && $event.preventDefault()"><UiIcon name="more-vertical" :size="18" /></summary>
@@ -321,6 +350,15 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
                 <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option>
               </select>
             </label>
+            <div v-if="a.entryScript" class="menu-path">
+              <span>{{ tr('启动脚本') }}</span>
+              <button type="button" class="path-value mono" :title="a.entryScript" :aria-label="tr('复制路径')" :disabled="pathCopyState === 'copying'" @click="copyStartupPath">{{ a.entryScript }}</button>
+              <span v-if="pathCopyState === 'copying' || pathCopyState === 'copied'" class="path-copy-status" role="status">{{ pathCopyState === 'copied' ? tr('已复制') : tr('复制中…') }}</span>
+              <div v-if="pathCopyState === 'failed'" class="path-copy-fallback">
+                <p role="alert">{{ tr('未能自动复制，请选中下方内容手动复制。') }}</p>
+                <textarea ref="manualPath" :value="a.entryScript" readonly rows="3" :aria-label="tr('启动脚本')" @focus="manualPath?.select()"></textarea>
+              </div>
+            </div>
             <details class="runtime-details">
               <summary><UiIcon name="server" :size="15" />{{ tr('运行详情') }}<UiIcon name="chevron-down" :size="13" /></summary>
               <dl><dt>{{ tr('状态') }}</dt><dd>{{ statusLabel }}</dd><dt>{{ tr('进程编号（PID）') }}</dt><dd class="mono">{{ a.pid || '—' }}</dd></dl>
@@ -367,8 +405,6 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 
 .menu-group { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; font-size: 12px; border-bottom: 1px solid var(--card-border, var(--border)); }
 .menu-group .group-select:focus-visible { outline: 2px solid var(--card-fg, var(--accent)); outline-offset: 2px; }
-.badge.checking, .badge.unknown { color: var(--card-status-amber, var(--amber)); }
-.services-heading { display: flex; justify-content: space-between; color: var(--card-muted, var(--text-dim)); font-size: 11px; margin-bottom: 4px; }
 .svc-source { margin-left: auto; white-space: nowrap; font-size: 10px; color: var(--card-muted, var(--text-faint)); }
 .svc-dot.inactive { background: var(--card-muted, var(--text-faint)); }
 .card {
@@ -378,11 +414,12 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   color: var(--card-fg, var(--text));
   border: 1px solid var(--card-border, var(--border));
   border-radius: var(--radius);
-  padding: 28px 16px 10px;
+  padding: 28px 18px 12px;
   min-width: 0;
+  min-height: 300px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 0;
   transition: border-color 0.2s, background-color 0.3s;
 }
 .card:hover { border-color: var(--card-muted, var(--text-faint)); }
@@ -397,14 +434,14 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 .card.s-degraded { --card-state-color: var(--card-status-amber, var(--amber)); }
 .card.s-failed { --card-state-color: #ef4444; }
 .card:is(.s-degraded, .s-failed) {
-  box-shadow: inset 0 3px 0 var(--card-state-color);
-  border-color: color-mix(in srgb, var(--card-state-color) 45%, var(--card-bg, var(--bg-elev)));
+  border-color: var(--card-state-color);
 }
 .card:is(.s-degraded, .s-failed):hover { border-color: var(--card-state-color); }
 .card :is(button, a, summary, select, input):focus-visible { outline: 2px solid var(--card-fg, var(--accent)); outline-offset: 3px; }
-.head { display: flex; flex-direction: column; gap: 8px; }
+.head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 12px; min-height: 48px; }
+.head :deep(.project-logo:not(.loaded)) { background: transparent; }
 .project-decoration { position: absolute; z-index: -1; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
-.name-row { display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: center; gap: 8px 10px; min-width: 0; min-height: 38px; }
+.name-row { display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: center; gap: 8px 10px; min-width: 0; min-height: 48px; }
 .design-watermark .name-row { grid-template-columns: minmax(0, 1fr); }
 .handle-top-left .name-row { grid-template-columns: 24px 38px minmax(0, 1fr); column-gap: 8px; }
 .handle-top-left.design-watermark .name-row { grid-template-columns: 24px minmax(0, 1fr); }
@@ -434,22 +471,26 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 /* Inputs already have a border: use that edge for focus instead of a second ring. */
 .card :is(.name-edit, .group-select):focus { border-color: var(--card-muted, var(--text-dim)); outline: none; box-shadow: none; }
 .card :is(.name-edit, .group-select):focus-visible { outline: none; box-shadow: none; }
-.identity-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.card .badge { padding: 0; background: transparent; border: 0; border-radius: 0; color: var(--card-muted, var(--text-dim)); font-size: 12px; white-space: nowrap; }
-.card .badge.running { color: var(--card-running-text, var(--green)); }
-.card .badge.starting, .card .badge.stopping, .card .badge.degraded { color: var(--card-status-amber, var(--amber)); }
-.card .badge.failed { color: var(--card-status-red, var(--red)); }
-.badge .dot { width: 6px; height: 6px; }
-.card .badge:is(.starting, .stopping) .dot { flex: 0 0 auto; width: 10px; height: 10px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; background: transparent; animation: card-status-spin .9s linear infinite; }
+.project-status { display: inline-flex; align-items: center; justify-self: end; gap: 7px; max-width: 140px; min-height: 48px; margin: 0; padding: 0; border: 0; background: transparent; color: var(--card-muted, var(--text-dim)); font-size: 12px; line-height: 1.6; cursor: default; }
+.project-status.running { color: var(--card-running-text, var(--green)); }
+.project-status:is(.starting, .stopping, .checking, .unknown, .degraded) { color: var(--card-status-amber, var(--amber)); }
+.project-status.failed { color: var(--card-status-red, var(--red)); }
+.status-symbol { display: grid; place-items: center; width: 14px; height: 16px; flex: 0 0 14px; }
+.status-text { min-width: 0; overflow-wrap: anywhere; color: var(--card-muted, var(--text-dim)); }
+.project-status:is(.failed, .degraded, .unknown) .status-text { color: inherit; }
+.status-dot { display: block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.project-status.stopped .status-dot { background: transparent; border: 1.5px solid currentColor; }
+.project-status:is(.starting, .stopping, .checking) .status-dot { width: 13px; height: 13px; border: 1.5px solid currentColor; border-right-color: transparent; background: transparent; animation: card-status-spin 1.1s linear infinite; }
+.project-status.stopping .status-dot { border-radius: 4px; animation-direction: reverse; }
+.project-status .status-dot.still { animation: none; }
 @keyframes card-status-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .card .badge:is(.starting, .stopping) .dot { animation: none; }
+  .project-status .status-dot { animation: none; }
 }
-.group-row { display: flex; align-items: center; gap: 6px; margin-left: auto; min-width: 0; color: var(--card-muted, var(--text-dim)); font-size: 11px; }
 .group-select { max-width: 132px; min-width: 0; padding: 3px 4px; font-size: 11px; color: var(--card-muted, var(--text-dim)); border-color: transparent; border-radius: 4px; background: transparent; }
 .group-select:hover { border-color: var(--card-border, var(--border)); }
 .group-select option { color: var(--card-fg, var(--text)); background: var(--card-bg, var(--bg-elev)); }
-.meta { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+.meta { display: flex; flex-direction: column; justify-content: center; gap: 5px; min-height: 88px; margin: 13px 0; font-size: 12px; }
 .services { display: flex; flex-direction: column; gap: 5px; max-height: 61px; overflow: auto; padding: 7px 9px; margin-bottom: 4px; background: var(--card-panel, var(--bg)); border-radius: 5px; }
 .services:focus-visible { outline: 2px solid var(--card-fg, var(--accent)); outline-offset: 2px; }
 .services::-webkit-scrollbar { width: 6px; }
@@ -477,20 +518,16 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 .svc-port { color: var(--card-muted, var(--text-dim)); flex-shrink: 0; min-width: 43px; text-align: right; }
 .svc-url { flex: 1; color: var(--card-link, #a9c3ef); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-underline-offset: 3px; text-decoration: none; }
 .svc-url:hover { text-decoration: underline; }
-.svc-url.dim, .meta-row.url.dim .v { color: var(--card-muted, var(--text-dim)); }
+.svc-url.dim { color: var(--card-muted, var(--text-dim)); }
 button.dim { color: var(--card-muted, var(--text-dim)); }
-.meta-row { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
-.meta-row .k { color: var(--card-muted, var(--text-dim)); width: 50px; flex-shrink: 0; font-size: 11px; }
-.meta-row .v { color: var(--card-muted, var(--text-dim)); min-width: 0; word-break: break-all; font-size: 11px; line-height: 1.5; }
-.meta-row.url .v { color: var(--card-link, #a9c3ef); cursor: pointer; text-decoration: none; }
-.meta-row.url .v:hover { text-decoration: underline; }
-.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .actions { margin: auto 0 0; padding: 12px 0 0; min-width: 0; border: 0; border-top: 1px solid var(--card-border, var(--border)); display: flex; flex-direction: column; gap: 10px; }
 .run-actions, .utility-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .actions button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex-shrink: 0; }
 .run-actions > button { min-height: 32px; padding: 6px 10px; font-size: 12px; }
 .run-actions > button.primary { background: var(--card-action-bg, #2f68cb); border-color: var(--card-action-bg, #2f68cb); color: var(--card-action-fg, #fff); }
 .run-actions > button.primary:hover:not(:disabled) { background: var(--card-action-hover, #3873d8); border-color: var(--card-action-hover, #3873d8); }
+.s-failed .run-actions > button.primary { color: var(--card-fg, var(--text)); background: transparent; border-color: var(--card-muted, var(--text-dim)); }
+.s-failed .run-actions > button.primary:hover:not(:disabled) { background: var(--card-panel, var(--bg-elev-2)); border-color: var(--card-fg, var(--text)); }
 .run-actions > button:focus-visible { outline-color: var(--card-fg, var(--accent-hover)); }
 .run-actions > button:not(.primary) { color: var(--card-fg, var(--text)); background: var(--card-panel, var(--bg-elev-2)); border-color: var(--card-border, var(--border)); }
 .run-actions > button:not(.primary):hover:not(:disabled) { border-color: var(--card-muted, var(--accent)); }
@@ -512,7 +549,14 @@ button.dim { color: var(--card-muted, var(--text-dim)); }
 .manage summary::-webkit-details-marker { display: none; }
 .manage summary[aria-disabled='true'] { opacity: .45; cursor: not-allowed; }
 .manage[open] > summary { color: var(--card-fg, var(--text)); }
-.manage-menu { right: 0; bottom: calc(100% + 6px); min-width: 210px; background: var(--card-bg, var(--bg-elev)); color: var(--card-fg, var(--text)); border-color: var(--card-border, var(--border)); }
+.manage-menu { right: 0; bottom: calc(100% + 6px); width: 280px; max-width: calc(100vw - 32px); background: var(--card-bg, var(--bg-elev)); color: var(--card-fg, var(--text)); border-color: var(--card-border, var(--border)); }
+.menu-path { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 10px; padding: 8px; font-size: 12px; border-bottom: 1px solid var(--card-border, var(--border)); }
+.menu-path .path-value { display: block; min-width: 0; padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: var(--card-link, #a9c3ef); text-align: left; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.menu-path .path-value:hover { background: var(--card-panel, var(--bg-elev-2)); text-decoration: underline; }
+.path-copy-status { grid-column: 2; font-size: 11px; color: var(--card-muted, var(--text-dim)); }
+.path-copy-fallback { grid-column: 1 / -1; min-width: 0; }
+.path-copy-fallback p { margin: 4px 0 6px; }
+.path-copy-fallback textarea { box-sizing: border-box; width: 100%; min-width: 0; font-size: 11px; resize: vertical; }
 .manage-menu > button, .runtime-details > summary { justify-content: flex-start; gap: 9px; text-align: left; color: var(--card-fg, var(--text)); }
 .runtime-details > summary { padding: 8px; font-size: 12px; }
 .manage-menu > button:hover, .runtime-details > summary:hover { background: var(--card-panel, var(--bg-elev-2)); color: var(--card-fg, var(--text)); }

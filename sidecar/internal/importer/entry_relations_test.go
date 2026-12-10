@@ -49,7 +49,7 @@ func TestChineseStartupAndDuplicateEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(candidate.AccessLinks) != 2 || candidate.AccessLinks[0].URL != "http://127.0.0.1:17653/" || candidate.AccessLinks[1].URL != "http://127.0.0.1:17653/admin" {
+	if len(candidate.AccessLinks) != 0 {
 		t.Fatalf("links: %+v", candidate.AccessLinks)
 	}
 	if candidate.EntryScript != main || candidate.AdapterType != "batch" {
@@ -63,9 +63,15 @@ func TestRelatedEntryRequiresSameReferencedFile(t *testing.T) {
 	fixtureFile(t, root, "code/start.mjs", "const url='http://localhost:3000/';")
 	fixtureFile(t, root, "管理.cmd", "cd /d \"%~dp0other\"\nnode start.mjs\nstart \"\" \"http://localhost:4000/admin\"\n")
 	fixtureFile(t, root, "other/start.mjs", "const url='http://localhost:4000/';")
-	got := suggestedAccessLinks(a)
-	if len(got) != 1 || got[0].URL != "http://localhost:3000/" {
-		t.Fatalf("unrelated links included: %+v", got)
+	if EntryLaunchTarget(a) == EntryLaunchTarget(filepath.Join(root, "管理.cmd")) {
+		t.Fatal("unrelated startup targets matched")
+	}
+	candidate, err := Import(a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidate.AccessLinks) != 0 {
+		t.Fatalf("script URLs must not become access links: %+v", candidate.AccessLinks)
 	}
 }
 
@@ -95,8 +101,33 @@ func TestBlogStartupReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cand.AccessLinks) != 2 {
+	if len(cand.AccessLinks) != 0 {
 		t.Fatalf("real links: %+v", cand.AccessLinks)
 	}
 	t.Logf("links: %+v", cand.AccessLinks)
+}
+
+func TestNestedWrapperDoesNotImportEnclosingRepository(t *testing.T) {
+	outer := t.TempDir()
+	fixtureFile(t, outer, "package.json", `{"name":"outer-launcher"}`)
+	for _, withPackage := range []bool{false, true} {
+		root := filepath.Join(outer, "outputs", "blog")
+		main := fixtureFile(t, root, "start.cmd", "@echo off\ncd /d \"%~dp0code\"\ncall node scripts/start-preview.mjs --open\n")
+		fixtureFile(t, root, "code/scripts/start-preview.mjs", "const url='http://localhost:17653/';")
+		expected := root
+		if withPackage {
+			fixtureFile(t, root, "code/package.json", `{"name":"blog"}`)
+			expected = filepath.Join(root, "code")
+		}
+		candidate, err := Import(main, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if candidate.Cwd != expected || candidate.ProjectRoot != expected {
+			t.Fatalf("inferred outer repository: %+v", candidate)
+		}
+		if len(candidate.AccessLinks) != 0 {
+			t.Fatal(candidate.AccessLinks)
+		}
+	}
 }

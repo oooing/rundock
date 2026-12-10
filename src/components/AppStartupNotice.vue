@@ -66,11 +66,12 @@ const description = computed(() => {
 .runtime-notice { display: flex; align-items: flex-start; gap: 7px; margin-top: 10px; color: var(--card-muted, var(--text-dim)); font-size: 11px; line-height: 1.6; }
 .runtime-notice svg { flex: 0 0 auto; margin-top: 2px; }
 .runtime-notice p { margin: 0 0 4px; overflow-wrap: anywhere; }
-.failure-log-link { width: 100%; display: flex; align-items: center; gap: 7px; padding: 10px; margin-top: 10px; text-align: left; border: 1px solid var(--card-status-red, var(--red)); border-radius: 7px; background: var(--card-panel, var(--bg)); color: var(--card-status-red, var(--red)); }
+.failure-log-link { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 35px; padding: 7px 0; margin: 0; text-align: left; border: 0; border-radius: 4px; background: transparent; color: var(--card-status-red, var(--red)); }
+.failure-log-link > svg:first-child { width: 38px; flex: 0 0 38px; }
 .failure-log-link strong { flex: 1; font-size: 12px; }.failure-log-link span { font-size: 11px; white-space: nowrap; }
 .failure-log-link:hover { background: var(--card-panel, var(--bg-elev-2)); }
 .failure-log-link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-.startup-error { font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.startup-error { margin-left: 48px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .startup-error > summary { display: flex; align-items: center; gap: 7px; padding: 2px 0; border-radius: 3px; cursor: pointer; list-style: none; }
 .startup-error > summary::-webkit-details-marker, .conflict-details summary::-webkit-details-marker { display: none; }
 .startup-error > summary strong { color: var(--card-fg, var(--text)); font-weight: 500; }

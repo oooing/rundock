@@ -129,7 +129,8 @@ func Import(scriptPath string, registry *adapter.Registry) (*Candidate, error) {
 	}
 
 	return &Candidate{
-		AccessLinks:  suggestedAccessLinks(abs),
+		// Retain the response field for compatibility; script text is not page evidence.
+		AccessLinks:  []accesslink.Link{},
 		Name:         name,
 		EntryScript:  abs,
 		Cwd:          cwd,
@@ -160,6 +161,15 @@ func detectProjectRoot(scriptAbs string) (string, []string) {
 		"nuxt.config.ts", "nuxt.config.js", "angular.json",
 	}
 	dir := start
+	// A wrapper that explicitly launches a nested Node file belongs to that
+	// bundle, not an enclosing repository that happens to contain package.json.
+	boundary := ""
+	if target := EntryLaunchTarget(scriptAbs); target != "" {
+		rel, err := filepath.Rel(start, target)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			dir, boundary = filepath.Dir(target), start
+		}
+	}
 	for i := 0; i < 6; i++ { // 最多向上 6 层
 		var hit []string
 		for _, m := range markers {
@@ -177,11 +187,17 @@ func detectProjectRoot(scriptAbs string) (string, []string) {
 		if len(hit) > 0 {
 			return dir, dedupStrings(hit)
 		}
+		if dir == boundary {
+			break
+		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
 		dir = parent
+	}
+	if boundary != "" {
+		return boundary, nil
 	}
 	return "", nil
 }

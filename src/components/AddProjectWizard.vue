@@ -6,7 +6,6 @@ import { isTauri } from '@/tauri/window'
 import { useAppsStore } from '@/stores/apps'
 import UiIcon from './UiIcon.vue'
 import StartupEntryPanel from './StartupEntryPanel.vue'
-import AccessLinkFields from './AccessLinkFields.vue'
 import './projectImport.css'
 import type { ImportCandidate, StartupDiscovery } from '@/types'
 
@@ -173,7 +172,7 @@ async function loadEntry(entry: string) {
   entryTimer = timeout
   try {
     const value = await api.import(entry, controller.signal)
-    if (!disposed && request === entryRequest && selected.value === entry && cleanPath.value === source) candidate.value = { ...value, accessLinks: value.accessLinks || [] }
+    if (!disposed && request === entryRequest && selected.value === entry && cleanPath.value === source) candidate.value = { ...value, accessLinks: [] }
   } catch (cause: unknown) {
     if (!disposed && request === entryRequest && (!controller.signal.aborted || timedOut)) error.value = timedOut ? tr('识别超时，请重试。') : cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -188,17 +187,6 @@ async function save() {
   saving.value = true; error.value = ''; errorPhase.value = 'save'
   try { const created = await apps.createFromCandidate(candidate.value, props.groupId); emit('added', created.name) }
   catch (e) { error.value = e instanceof Error ? e.message : String(e) }
-  finally { saving.value = false }
-}
-async function mergeAccessLinks(id: string) {
-  if (!candidate.value || saving.value) return
-  const existingApp = apps.apps.find(a => a.id === id)
-  if (!existingApp) return
-  saving.value = true; error.value = ''; errorPhase.value = 'save'
-  try {
-    await apps.update(id, { accessLinks: [...(existingApp.accessLinks || []), ...(candidate.value.accessLinks || [])] })
-    emit('added', existingApp.name)
-  } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
   finally { saving.value = false }
 }
 onMounted(() => { pathInput.value?.focus({ preventScroll: true }); if (props.initialPath) void inspect() })
@@ -262,9 +250,8 @@ onUnmounted(() => { disposed = true; invalidateSource(); if (previousFocus?.isCo
             <label><input v-model="allowDuplicate" type="checkbox" :disabled="saving" />{{ tr('仍作为独立项目添加') }}</label>
           </section>
           <section v-if="candidate?.relatedApps?.length" class="duplicate-note">
-            <div v-for="related in candidate.relatedApps" :key="related.id"><p>{{ tr('与「{0}」调用相同启动脚本', [related.name]) }}</p><button :disabled="saving || !candidate.accessLinks?.length" @click="mergeAccessLinks(related.id)">{{ tr('将访问入口合并到已有项目') }}</button></div>
+            <div v-for="related in candidate.relatedApps" :key="related.id"><p>{{ tr('与「{0}」调用相同启动脚本', [related.name]) }}</p></div>
           </section>
-          <section v-if="candidate" class="import-details"><h3>{{ tr('访问入口') }}</h3><AccessLinkFields v-model="candidate.accessLinks" :disabled="saving" /></section>
         </div>
       </div>
       <footer><span>{{ tr('添加后不会自动启动') }}</span><button class="cancel" :disabled="saving" @click="emit('close')">{{ tr('取消') }}</button><button class="primary" :disabled="recognizing || saving || duplicateBlocked || !candidate?.name.trim() || !!existing" @click="save">{{ saving ? tr('正在添加…') : hasDanger ? tr('我已知晓风险，确认导入') : tr('确认添加') }}</button></footer>

@@ -1,10 +1,39 @@
 package recovery
 
 import (
+	"path/filepath"
 	"strconv"
 
+	"github.com/launcher-sidecar/internal/importer"
 	"github.com/launcher-sidecar/internal/store"
 )
+
+// Older imports can have a working directory inferred from an enclosing repo.
+// When an explicit Node launch target proves a narrower bundle, constrain only
+// runtime attribution; do not rewrite the saved startup configuration.
+func runtimeProjectScope(a *store.App) *store.App {
+	if a == nil || !filepath.IsAbs(a.EntryScript) || !filepath.IsAbs(a.Cwd) {
+		return a
+	}
+	target := importer.EntryLaunchTarget(a.EntryScript)
+	if target == "" || !Inside(a.Cwd, target) {
+		return a
+	}
+	root := filepath.Dir(a.EntryScript)
+	for Inside(a.Cwd, root) && !SameProject(root, a.Cwd) {
+		if Inside(root, target) {
+			copy := *a
+			copy.Cwd = root
+			return &copy
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			break
+		}
+		root = parent
+	}
+	return a
+}
 
 func validParentCreation(child, parent string) bool {
 	c, ce := strconv.ParseUint(child, 10, 64)
@@ -41,6 +70,7 @@ func OwnedProcesses(a *store.App, snapshot RuntimeSnapshot) map[int]bool {
 }
 
 func runtimeOwnership(a *store.App, snapshot RuntimeSnapshot, byPID map[int]Process) func(int) bool {
+	a = runtimeProjectScope(a)
 	managed := map[int]ProcessOwner{}
 	for _, root := range snapshot.ManagedRoots {
 		p, ok := byPID[root.PID]
@@ -48,7 +78,10 @@ func runtimeOwnership(a *store.App, snapshot RuntimeSnapshot, byPID map[int]Proc
 			managed[root.PID] = root
 		}
 	}
-	projects := append([]*store.App{a}, snapshot.Projects...)
+	projects := []*store.App{a}
+	for _, project := range snapshot.Projects {
+		projects = append(projects, runtimeProjectScope(project))
+	}
 	// Cache direct evidence once per snapshot inspection, not per listener.
 	type evidence struct{ found, ours bool }
 	direct := map[int]evidence{}

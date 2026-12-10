@@ -3,8 +3,6 @@ package importer
 import (
 	"crypto/sha256"
 	"fmt"
-	"github.com/launcher-sidecar/internal/accesslink"
-	"github.com/launcher-sidecar/internal/probe"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,7 +37,6 @@ func boundedEntryText(path string) string {
 
 var batchCD = regexp.MustCompile(`(?im)^\s*@?cd\s+(?:/d\s+)?"?([^"\r\n]+)"?\s*$`)
 var batchNode = regexp.MustCompile(`(?im)^\s*@?(?:call\s+)?node(?:\.exe)?\s+(?:"([^"]+)"|([^\s"&|]+))`)
-var localURL = regexp.MustCompile("https?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]+)?(?:/[^\\s\"'`<>)]*)?")
 
 // Only resolve an explicit local Node file from simple CMD wrappers. Complex
 // shell expressions remain user-configured; no script is evaluated.
@@ -79,43 +76,4 @@ func EntryLaunchTarget(script string) string {
 		return ""
 	}
 	return resolved
-}
-
-func suggestedAccessLinks(script string) []accesslink.Link {
-	links := []accesslink.Link{}
-	collect := func(text string) {
-		for _, raw := range localURL.FindAllString(text, -1) {
-			if !probe.LocalWebURL(raw) {
-				continue
-			}
-			// API and health URLs are not browser destinations.
-			if strings.Contains(raw, "/api/") || strings.Contains(raw, "/__") {
-				continue
-			}
-			name := "首页"
-			if strings.Contains(raw, "/admin") {
-				name = "管理后台"
-			} else if strings.TrimRight(raw, "/") != raw && len(links) > 0 {
-				name = "预览"
-			}
-			links = append(links, accesslink.Link{Name: name, URL: raw})
-		}
-	}
-	target := EntryLaunchTarget(script)
-	if target != "" {
-		collect(boundedEntryText(target))
-	}
-	collect(boundedEntryText(script))
-	// A sibling is related only when it invokes the exact same local Node file.
-	if target != "" {
-		siblings, _ := os.ReadDir(filepath.Dir(script))
-		for _, sibling := range siblings {
-			p := filepath.Join(filepath.Dir(script), sibling.Name())
-			if !sibling.IsDir() && supportedScript(p) && strings.EqualFold(EntryLaunchTarget(p), target) {
-				collect(boundedEntryText(p))
-			}
-		}
-	}
-	normalized, _ := accesslink.Normalize(links)
-	return normalized
 }

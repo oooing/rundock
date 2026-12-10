@@ -119,3 +119,15 @@ test('native recovery intent blocks every queued project before HTTP catches up'
   h.update.report.remaining = [{ id: 'other' }]
   await h.store.start('app')
 })
+
+
+test('new imports ignore guessed shortcuts from older backends without changing existing saved links', async () => {
+  const h = setup()
+  const links = [{ name: '管理后台', url: 'http://localhost:3000/admin' }]
+  h.store.apps.value[0].accessLinks = links
+  let body
+  h.api.createApp = async value => { body = value; return { ...value, id: 'new' } }
+  await h.store.createFromCandidate({ name: 'New project', accessLinks: links })
+  assert.equal(body.accessLinks.length, 0)
+  assert.deepEqual(h.store.apps.value.find(app => app.id === 'app').accessLinks, links)
+})

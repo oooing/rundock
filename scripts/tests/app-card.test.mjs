@@ -16,7 +16,7 @@ test('failed card has a direct icon button for this project log, outside collaps
   const documentBefore = globalThis.document, windowBefore = globalThis.window
   globalThis.document = { addEventListener() {}, removeEventListener() {} }
   globalThis.window = { addEventListener() {}, removeEventListener() {} }
-  const calls = []
+  const calls = [], opened = []
   const read = path => readFileSync(new URL('../../' + path, import.meta.url), 'utf8')
   const common = {
     vue, '@/i18n': { tr: (text, values = []) => text.replace(/\{(\d+)\}/g, (_, index) => String(values[index])) },
@@ -39,12 +39,10 @@ test('failed card has a direct icon button for this project log, outside collaps
     './AppStartupNotice.vue': { default: noticeComponent },
     './PortResolutionDialog.vue': { default: { setup: () => () => null } },
     './RestartDialog.vue': { default: { setup: () => () => null } },
-    './ProjectAccessLinks.vue': { default: { setup: () => () => null } },
     '@/utils/cardServices': compile(read('src/utils/cardServices.ts')),
     '@/utils/cardColors': compile(read('src/utils/cardColors.ts')),
     '@/stores/motion': { runningEffect: vue.ref('breathe'), startingEffect: vue.ref('sweep') },
     '@/stores/cardAppearance': { cardDesign: vue.ref('icon'), cardHandlePosition: vue.ref('top-center') },
-    './StartupIndicator.vue': { default: { setup: () => () => vue.h('span') } },
   }).default
   const node = (type, text = '') => ({ type, text, props: {}, children: [], parent: null })
   const renderer = vue.createRenderer({
@@ -58,7 +56,7 @@ test('failed card has a direct icon button for this project log, outside collaps
   const fixture = vue.reactive({ id: 'failed-project', name: 'Fixture', status: 'failed',
     cardColor: '', entryScript: 'C:\\fixture\\start.bat', services: [], portHints: [3000,8000], lastUrl: 'http://localhost:3000' })
   const app = renderer.createApp(component, { app: fixture,
-    groups: [], onLog: id => calls.push(id) })
+    groups: [], onLog: id => calls.push(id), onOpenUrl: (id, url) => opened.push({ id, url }) })
   try {
     const root=node('root');app.mount(root)
     await Promise.resolve();await vue.nextTick()
@@ -72,10 +70,21 @@ test('failed card has a direct icon button for this project log, outside collaps
     assert.deepEqual(calls,['failed-project'])
     assert.ok(nodes.some(el=>el.type==='button'&&el.props['aria-label']==='查看日志'), 'regular log icon remains available')
     assert.ok(nodes.some(el=>el.text==='启动脚本'))
+    assert.ok(!nodes.some(el => el.props.class === 'group-row'), 'group is managed only in the more menu')
+    const cardBody = nodes.find(el => el.props.class === 'meta')
+    assert.ok(!all(cardBody).some(el => el.text === fixture.entryScript), 'startup path is not shown in the card body')
+    const menu = nodes.find(el => el.props.class === 'manage-menu')
+    const copyPath = all(menu).find(el => el.props['aria-label'] === '复制路径')
+    assert.equal(copyPath.type, 'button')
+    assert.equal(copyPath.text, fixture.entryScript, 'the path value itself is clickable')
     assert.equal(nodes.filter(el=>el.props.class==='svc-row').length,0, 'configured hints are not discovered services')
     assert.ok(!nodes.some(el => el.type === 'a' && el.props.href === fixture.lastUrl), 'failed card must not expose a stale URL')
     assert.equal(nodes.find(el => el.type === 'button' && el.props['aria-label'] === '打开 URL').props.disabled, true)
     assert.ok(!nodes.some(el=>el.text==='可以重新启动'), 'free port must not make a failed start look successful')
+    const statusNode = () => all(root).find(el => String(el.props.class).split(' ').includes('project-status'))
+    assert.equal(statusNode().parent.props.class, 'head', 'status belongs beside the project title')
+    assert.equal(statusNode().props.role, 'status')
+    assert.ok(all(statusNode()).some(el => el.props['data-icon'] === 'close'), 'failure uses a cross instead of the running dot')
     const service = (port, role = 'unknown') => ({ id: String(port), port, role, url: `http://localhost:${port}`, health: 'healthy' })
     const liveServices = [service(9100, 'frontend'), service(18009, 'backend'), service(8081)]
     fixture.knownServices = [service(8009, 'backend'), ...liveServices]
@@ -87,9 +96,8 @@ test('failed card has a direct icon button for this project log, outside collaps
       const rendered = all(root)
       const rows = rendered.filter(el => el.props.class === 'svc-row')
       assert.equal(rows.length, 3, status + ' counts only current services')
-      const heading = rendered.find(el => el.props.class === 'services-heading')
-      assert.ok(all(heading).some(el => el.text === '服务与端口'))
-      assert.ok(!all(heading).some(el => el.text === '3'), 'service count is not displayed in the heading')
+      assert.ok(!rendered.some(el => el.props.class === 'services-heading'), 'service rows need no visible heading')
+      assert.ok(rendered.some(el => el.props.role === 'region' && el.props['aria-label'] === '服务与端口'), 'service region keeps its accessible name')
       const details = rendered.find(el => el.props.class === 'runtime-details')
       const detailNodes = all(details), detailText = detailNodes.map(el => el.text).join(' ')
       assert.match(detailText, /8009/)
@@ -99,6 +107,30 @@ test('failed card has a direct icon button for this project log, outside collaps
       await vue.nextTick()
       assert.equal(all(root).filter(el => el.props.class === 'svc-row').length, 0, status + ' must not fall back to stale ports')
     }
+    const savedLinks = [{ name: '博客首页', url: 'http://localhost:17653/' }, { name: '管理后台', url: 'http://localhost:17653/admin' }]
+    fixture.accessLinks = savedLinks
+    fixture.lastUrl = savedLinks[0].url
+    for (const status of ['stopped', 'failed', 'running']) {
+      fixture.status = status
+      fixture.services = []
+      await vue.nextTick()
+      const current = all(root)
+      assert.doesNotMatch(current.map(el => el.text).join(' '), /博客首页|管理后台|添加访问入口|编辑访问入口/)
+      assert.ok(!current.some(el => el.type === 'a'), 'saved links and lastUrl are not live page evidence')
+      assert.equal(current.find(el => el.props['aria-label'] === '打开 URL').props.disabled, true)
+      assert.deepEqual(JSON.parse(JSON.stringify(fixture.accessLinks)), savedLinks, 'hiding must preserve saved links')
+    }
+    fixture.services = [{ ...service(9100), webState: 'available', webUrl: 'http://localhost:9100/' }]
+    await vue.nextTick()
+    assert.ok(all(root).some(el => el.type === 'a' && el.props.href === 'http://localhost:9100/'))
+    const open = all(root).find(el => el.props['aria-label'] === '打开 URL')
+    assert.equal(open.props.disabled, false)
+    open.props.onClick()
+    assert.deepEqual(opened, [{ id: fixture.id, url: 'http://localhost:9100/' }], 'open the verified page instead of the saved shortcut')
+    fixture.services[0].webState = 'unavailable'
+    await vue.nextTick()
+    assert.ok(!all(root).some(el => el.type === 'a'))
+    assert.equal(all(root).find(el => el.props['aria-label'] === '打开 URL').props.disabled, true)
     fixture.status = 'degraded'
     fixture.services = [{ ...service(17655, 'backend'), health: 'unhealthy', healthReason: 'http_status:503', healthProbeUrl: 'http://localhost:17655/api/health' },
       { ...service(5284), health: 'unhealthy', statusScope: 'auxiliary', healthReason: 'http_status:400' }]
@@ -142,6 +174,7 @@ test('failed card has a direct icon button for this project log, outside collaps
       assert.notEqual(action.props.disabled, undefined)
       assert.ok(all(action).some(el => el.text === (status === 'stopped' ? '等待恢复' : '正在恢复，等待结果')))
       assert.ok(!current.some(el => el.props.class === 'runtime-notice'), 'hide contradictory external restart instruction')
+      assert.match(statusNode().props.class, /starting/, 'recovery marker must match the waiting label even if the process is running')
       const log = current.find(el => el.props['aria-label'] === '查看日志')
       assert.ok(!log.props.disabled)
       for (let parent = log.parent; parent; parent = parent.parent) assert.ok(!parent.props.disabled, 'logs remain usable')
@@ -150,9 +183,22 @@ test('failed card has a direct icon button for this project log, outside collaps
     fixture.updateRecovery = { pending: false, message: '启动超过 60 秒仍未就绪' }
     await vue.nextTick()
     assert.match(all(root).map(el => el.text).join(' '), /恢复未完成.*启动超过 60 秒仍未就绪/)
+    assert.match(statusNode().props.class, /failed/, 'incomplete recovery must not keep a green running dot')
     assert.ok(!all(root).some(el => el.props.class === 'recovery-action'))
     fixture.updateRecovery = null
     await vue.nextTick()
     assert.ok(!all(root).some(el => String(el.props.class).includes('recovery-notice')))
+    fixture.runtimeCheck = { state: 'clear' }
+    for (const state of ['running', 'starting', 'stopping', 'stopped', 'failed', 'degraded', 'checking', 'unknown']) {
+      fixture.status = state
+      await vue.nextTick()
+      assert.ok(String(statusNode().props.class).split(' ').includes(state), state + ' marker follows the current state')
+      assert.equal(all(root).find(el => el.type === 'article').props['aria-busy'], ['starting', 'stopping', 'checking'].includes(state) || undefined)
+    }
+    fixture.status = 'running'
+    fixture.runtimeCheck = { state: 'reserved' }
+    await vue.nextTick()
+    assert.match(statusNode().props.class, /degraded/)
+    assert.ok(all(statusNode()).some(el => el.text === '系统保留端口'), 'a reserved port overrides stale running state')
   } finally { app.unmount();globalThis.document=documentBefore;globalThis.window=windowBefore }
 })

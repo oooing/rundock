@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -105,4 +106,47 @@ func TestRuntimeOwnershipProjectBoundaries(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRuntimeOwnershipConstrainsLegacyBroadCwdToExplicitBundle(t *testing.T) {
+	outer := t.TempDir()
+	root := filepath.Join(outer, "outputs", "blog")
+	target := filepath.Join(root, "code", "scripts", "start-preview.mjs")
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("// test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(root, "start.cmd")
+	if err := os.WriteFile(entry, []byte("cd /d \"%~dp0code\"\nnode scripts/start-preview.mjs\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	blog := &store.App{ID: "blog", Cwd: outer, EntryScript: entry}
+	dock := &store.App{ID: "dock", Cwd: outer, EntryScript: filepath.Join(outer, "dev.ps1")}
+	snap := RuntimeSnapshot{
+		Projects: []*store.App{blog, dock},
+		Processes: []Process{
+			{PID: 100, Created: "1000", Executable: filepath.Join(outer, "sidecar.exe")},
+			{PID: 101, Created: "1001", Executable: filepath.Join(t.TempDir(), "node.exe"), CommandLine: `node "` + filepath.Join(outer, "node_modules", "vite", "bin", "vite.js") + `"`},
+			{PID: 102, Created: "1002", Executable: filepath.Join(t.TempDir(), "node.exe"), CommandLine: `node "` + target + `"`},
+		},
+		Listeners: []probe.PortListener{{PID: 100, Port: 17655}, {PID: 101, Port: 17656}, {PID: 102, Port: 17653}},
+	}
+	got := InspectRuntime(blog, nil, snap)
+	if len(got.Services) != 1 || got.Services[0].Port != 17653 {
+		t.Fatalf("claimed enclosing app ports: %+v", got.Services)
+	}
+	got = InspectRuntime(dock, nil, snap)
+	if len(got.Services) != 2 || got.Services[0].Port != 17655 || got.Services[1].Port != 17656 {
+		t.Fatalf("claimed nested app ports: %+v", got.Services)
+	}
+	snap.Processes = snap.Processes[:2]
+	snap.Listeners = snap.Listeners[:2]
+	if got := InspectRuntime(blog, nil, snap); got.State != "clear" || len(got.Services) != 0 {
+		t.Fatalf("stopped blog appeared running: %+v", got)
+	}
+	if blog.Cwd != outer {
+		t.Fatal("rewrote saved launch configuration")
+	}
 }

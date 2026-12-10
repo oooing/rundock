@@ -1865,5 +1865,6 @@
   "更新后自动恢复中，确认结果后即可操作": "Restoring after the update. Controls will be available once the result is confirmed.",
   "项目正在自动恢复，请等待结果后再操作": "This project is being restored. Wait for the result before continuing.",
   "暂时无法读取恢复进度，正在等待确认": "Unable to read restore progress. Waiting for confirmation.",
-  "自动恢复未完成，请查看日志后重试": "Automatic restore did not finish. Check the logs before retrying."
+  "自动恢复未完成，请查看日志后重试": "Automatic restore did not finish. Check the logs before retrying.",
+  "复制路径": "Copy path"
 }

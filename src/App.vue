@@ -28,9 +28,11 @@ import {
   isTauri as isTauriShell,
   onFileDragDrop,
   onTauriEvent,
+  openExternalURL,
   quitApp,
   showMainWindow,
 } from '@/tauri/window'
+import { summarizePreflight, type CardGitSummary } from '@/utils/cardGit'
 import type { CloudBuildStatus, ImportCandidate, PendingOp } from '@/types'
 
 const conn = useConnectionStore()
@@ -56,10 +58,61 @@ const cloudDetailsApp = computed(() => apps.apps.find(app => app.id === cloudDet
 const initialImportPath = ref('')
 const logAppId = ref<string | null>(null)
 const releaseAppId = ref<string | null>(readReleaseSession()?.appId || null)
-watch(releaseAppId, (appId) => {
+const gitSummaries = ref<Record<string, CardGitSummary>>({})
+const gitSummaryChecked = new Set<string>()
+const gitSummaryQueue: string[] = []
+let gitSummaryRunning = 0
+
+async function loadGitSummary(appId: string) {
+  try {
+    const pf = await api.releasePreflight(appId, false)
+    gitSummaries.value = { ...gitSummaries.value, [appId]: summarizePreflight(pf) }
+  } catch {
+    /* Non-Git projects or unavailable sidecar: silently keep empty summary. */
+  }
+}
+
+function drainGitSummaryQueue() {
+  while (gitSummaryRunning < 2 && gitSummaryQueue.length > 0) {
+    const nextId = gitSummaryQueue.shift()!
+    gitSummaryRunning++
+    void loadGitSummary(nextId).finally(() => {
+      gitSummaryRunning--
+      drainGitSummaryQueue()
+    })
+  }
+}
+
+function enqueueGitSummary(appId: string, force = false) {
+  if (!conn.sidecarReady) return
+  if (!force && gitSummaryChecked.has(appId)) return
+  gitSummaryChecked.add(appId)
+  if (!gitSummaryQueue.includes(appId)) gitSummaryQueue.push(appId)
+  drainGitSummaryQueue()
+}
+
+watch(
+  () => [conn.sidecarReady, apps.apps.map(a => a.id).join(',')],
+  () => {
+    if (!conn.sidecarReady) return
+    for (const app of apps.apps) enqueueGitSummary(app.id)
+  },
+  { immediate: true },
+)
+
+watch(releaseAppId, (appId, prevAppId) => {
   const saved = readReleaseSession()
   rememberReleaseSession(appId ? (saved?.appId === appId ? saved : { appId }) : null)
+  if (!appId && prevAppId) enqueueGitSummary(prevAppId, true)
 }, { flush: 'sync' })
+
+async function handleOpenExternal(url: string) {
+  try {
+    await openExternalURL(url)
+  } catch (e: any) {
+    showToast(e?.message || tr('打开外链失败'), 4000, 'error')
+  }
+}
 const dragOver = ref(false)
 const projectContent = ref<HTMLElement | null>(null)
 const importPanelOpen = ref(false)
@@ -428,7 +481,9 @@ onUnmounted(() => {
       >
         <Dashboard
           :cloud-alerts="cloudAlerts"
+          :git-summaries="gitSummaries"
           @cloud-details="cloudDetailsAppId = $event"
+          @open-external="handleOpenExternal"
           :groups="groups.groups"
           :moving="movingGroups"
           :group-view="selectedGroupId !== null"

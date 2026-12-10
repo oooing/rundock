@@ -57,10 +57,11 @@ export function getCardVisualStyle(color?: string | null, stopped = false): Reco
   const runningGreen = ['#34d399', '#166534', '#052e16', '#dcfce7', '#000500', '#fbfffc'].find(color => contrast(color) >= 4.5)!
   return {
     '--card-bg': bg,
+    '--card-aura': savedBg,
     '--card-fg': fg,
     '--card-muted': readable(darkText ? '#475569' : '#cbd5e1'),
-    '--card-panel': darkText ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)',
-    '--card-border': darkText ? 'rgba(17, 24, 39, 0.18)' : 'rgba(255, 255, 255, 0.16)',
+    '--card-panel': darkText ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.22)',
+    '--card-border': darkText ? 'rgba(17, 24, 39, 0.16)' : 'rgba(255, 255, 255, 0.14)',
     '--card-link': fg,
     '--card-action-bg': action.background,
     '--card-action-hover': action.hover,
@@ -80,9 +81,9 @@ export function getCardActionColors(background: string, darkText: boolean) {
     return Math.round(channel * (1 - amount) + target * amount).toString(16).padStart(2, '0')
   }).join('')
   return {
-    background: mix(darkText ? 0 : 255, darkText ? 0.6 : 0.55),
-    hover: mix(darkText ? 0 : 255, darkText ? 0.68 : 0.65),
-    text: darkText ? '#f8fafc' : '#111827',
+    background: mix(darkText ? 0 : 255, darkText ? 0.72 : 0.84),
+    hover: mix(darkText ? 0 : 255, darkText ? 0.82 : 0.92),
+    text: darkText ? '#f8fafc' : '#0f172a',
   }
 }
 

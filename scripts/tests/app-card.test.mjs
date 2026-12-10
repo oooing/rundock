@@ -14,6 +14,11 @@ function compile(source, modules = {}) {
 
 test('failed card has a direct icon button for this project log, outside collapsed details', async () => {
   const documentBefore = globalThis.document, windowBefore = globalThis.window
+  const navigatorBefore = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const copiedPaths = [], openedFolders = []
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: {
+    async writeText(value) { copiedPaths.push(value) },
+  } } })
   globalThis.document = { addEventListener() {}, removeEventListener() {} }
   globalThis.window = { addEventListener() {}, removeEventListener() {} }
   const calls = [], opened = []
@@ -56,7 +61,7 @@ test('failed card has a direct icon button for this project log, outside collaps
   const fixture = vue.reactive({ id: 'failed-project', name: 'Fixture', status: 'failed',
     cardColor: '', entryScript: 'C:\\fixture\\start.bat', services: [], portHints: [3000,8000], lastUrl: 'http://localhost:3000' })
   const app = renderer.createApp(component, { app: fixture,
-    groups: [], onLog: id => calls.push(id), onOpenUrl: (id, url) => opened.push({ id, url }) })
+    groups: [], onLog: id => calls.push(id), onOpenUrl: (id, url) => opened.push({ id, url }), onOpenDir: id => openedFolders.push(id) })
   try {
     const root=node('root');app.mount(root)
     await Promise.resolve();await vue.nextTick()
@@ -77,6 +82,29 @@ test('failed card has a direct icon button for this project log, outside collaps
     const copyPath = all(menu).find(el => el.props['aria-label'] === '复制路径')
     assert.equal(copyPath.type, 'button')
     assert.equal(copyPath.text, fixture.entryScript, 'the path value itself is clickable')
+    fixture.cwd = 'C:\\资料 目录\\项目'
+    await vue.nextTick()
+    const folderOpen = () => all(root).find(el => el.props['aria-label'] === '打开项目文件夹')
+    const folderCopy = () => all(root).find(el => el.props['aria-label'] === '复制文件夹路径')
+    assert.equal(folderCopy().props.title, fixture.cwd, 'copy uses the saved working directory')
+    folderOpen().props.onClick()
+    assert.deepEqual(openedFolders, [fixture.id])
+    await folderCopy().props.onClick()
+    assert.equal(copiedPaths.at(-1), fixture.cwd, 'copy the full folder path including spaces and Unicode')
+    await copyPath.props.onClick()
+    assert.equal(copiedPaths.at(-1), fixture.entryScript, 'the more menu still copies the script path separately')
+    const utilityActions = all(root).find(el => el.props.class === 'utility-actions')
+    assert.equal(utilityActions.children.find(el => el.type === 'button'), folderOpen(), 'folder is the first footer icon')
+    assert.equal(all(utilityActions).filter(el => el.props['data-icon'] === 'folder').length, 1, 'one folder icon only')
+    assert.ok(all(menu).includes(folderCopy()), 'folder path copying is kept in the more menu')
+    fixture.cwd = ''
+    const originalScript = fixture.entryScript
+    fixture.entryScript = 'C:\\start.bat'
+    await vue.nextTick()
+    await folderCopy().props.onClick()
+    assert.equal(copiedPaths.at(-1), 'C:\\', 'fallback retains the Windows drive root separator')
+    fixture.entryScript = originalScript
+    await vue.nextTick()
     assert.equal(nodes.filter(el=>el.props.class==='svc-row').length,0, 'configured hints are not discovered services')
     assert.ok(!nodes.some(el => el.type === 'a' && el.props.href === fixture.lastUrl), 'failed card must not expose a stale URL')
     assert.equal(nodes.find(el => el.type === 'button' && el.props['aria-label'] === '打开 URL').props.disabled, true)
@@ -200,5 +228,9 @@ test('failed card has a direct icon button for this project log, outside collaps
     await vue.nextTick()
     assert.match(statusNode().props.class, /degraded/)
     assert.ok(all(statusNode()).some(el => el.text === '系统保留端口'), 'a reserved port overrides stale running state')
-  } finally { app.unmount();globalThis.document=documentBefore;globalThis.window=windowBefore }
+  } finally {
+    app.unmount();globalThis.document=documentBefore;globalThis.window=windowBefore
+    if (navigatorBefore) Object.defineProperty(globalThis, 'navigator', navigatorBefore)
+    else delete globalThis.navigator
+  }
 })

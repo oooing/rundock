@@ -63,9 +63,9 @@ const description = computed(() => {
 <style scoped>
 .health-notice { margin-top: 10px; padding: 10px; border: 1px solid var(--card-status-amber, var(--amber)); border-radius: 7px; background: var(--card-panel, var(--bg)); color: var(--card-fg, var(--text)); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .health-heading { display: flex; align-items: center; gap: 6px; color: var(--card-status-amber, var(--amber)); }.health-heading strong { flex: 1; }.health-heading button { display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: inherit; font-size: 11px; min-height: 28px; padding: 2px 4px; }.health-heading button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }.health-notice ul { list-style: none; padding: 0; margin: 6px 0 0; }.health-notice li + li { margin-top: 6px; }.health-notice small { display: block; color: var(--card-muted, var(--text-dim)); font-size: 11px; }.health-notice p { margin: 6px 0 0; }
-.runtime-notice { display: flex; align-items: flex-start; gap: 7px; margin-top: 10px; color: var(--card-muted, var(--text-dim)); font-size: 11px; line-height: 1.6; }
+.runtime-notice { display: flex; align-items: flex-start; gap: 7px; margin-top: 6px; color: var(--card-muted, var(--text-dim)); font-size: 11px; line-height: 1.6; }
 .runtime-notice svg { flex: 0 0 auto; margin-top: 2px; }
-.runtime-notice p { margin: 0 0 4px; overflow-wrap: anywhere; }
+.runtime-notice p { margin: 0; overflow-wrap: anywhere; }
 .failure-log-link { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 35px; padding: 7px 0; margin: 0; text-align: left; border: 0; border-radius: 4px; background: transparent; color: var(--card-status-red, var(--red)); }
 .failure-log-link > svg:first-child { width: 38px; flex: 0 0 38px; }
 .failure-log-link strong { flex: 1; font-size: 12px; }.failure-log-link span { font-size: 11px; white-space: nowrap; }

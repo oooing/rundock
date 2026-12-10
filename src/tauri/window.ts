@@ -57,6 +57,25 @@ export async function openProjectReleases(): Promise<void> {
   await open('https://github.com/oooing/rundock/releases')
 }
 
+/** Open a user-configured or repository http/https URL in the system browser. */
+export async function openExternalURL(url: string): Promise<void> {
+  const trimmed = url.trim()
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Invalid URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Unsupported URL protocol')
+  }
+  if (isTauri) {
+    await open(parsed.toString())
+    return
+  }
+  window.open(parsed.toString(), '_blank', 'noopener,noreferrer')
+}
+
 /** Native path chooser returns a real path, unlike a browser file input. */
 export async function selectProjectPath(kind: 'script' | 'folder'): Promise<string | null> {
   return invoke('select_project_path', { kind })

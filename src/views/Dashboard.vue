@@ -5,6 +5,7 @@ import { useCardDrag } from '@/utils/useCardDrag'
 import AppCard from '@/components/AppCard.vue'
 import UiIcon from '@/components/UiIcon.vue'
 import type { AppView, CloudBuildStatus, Group, ServiceRole } from '@/types'
+import type { CardGitSummary } from '@/utils/cardGit'
 
 const props = defineProps<{
   apps: AppView[]
@@ -17,6 +18,7 @@ const props = defineProps<{
   groupView?: boolean
   nativeDrop?: boolean
   cloudAlerts?: CloudBuildStatus[]
+  gitSummaries?: Record<string, CardGitSummary>
 }>()
 
 const emit = defineEmits<{
@@ -27,6 +29,7 @@ const emit = defineEmits<{
   (e: 'restart', id: string): void
   (e: 'log', id: string): void
   (e: 'open-url', id: string, url?: string): void
+  (e: 'open-external', url: string): void
   (e: 'open-dir', id: string): void
   (e: 'release', id: string): void
   (e: 'cloud-details', id: string): void
@@ -91,7 +94,9 @@ const { draggingId, dragOverId, dropEdge, singleColumn, dragMessage, onCardDragS
         <AppCard
           :app="a"
           :cloud-alerts="cloudAlerts?.filter(alert => alert.appId === a.id)"
+          :git-summary="gitSummaries?.[a.id]"
           @cloud-details="emit('cloud-details', $event)"
+          @open-external="emit('open-external', $event)"
           :groups="groups"
           :moving="moving[a.id]"
           @move-group="(id, groupId) => emit('move-group', id, groupId)"
@@ -123,6 +128,7 @@ const { draggingId, dragOverId, dropEdge, singleColumn, dragMessage, onCardDragS
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+  grid-auto-rows: 1fr;
   align-items: stretch;
   gap: 16px;
 }

@@ -17,16 +17,18 @@ function mount(name, native, open) {
     '@/stores/groups': { useGroupsStore: () => ({ groups: [] }) },
     '@/stores/apps': { useAppsStore: () => ({ apps: [] }) },
     '@/components/UiIcon.vue': { default: { render: () => null } },
+    './CopyErrorButton.vue': { default: { render: () => null } },
     '../../package.json': { default: { version: '2.0.14' } },
     '@/stores/appUpdate': { appUpdate: vue.reactive({ phase: 'idle', error: 'Test error' }) },
     '@/tauri/window': { isTauri: native, getAppVersion: async () => '2.0.14', openProjectGitHub: open, openProjectReleases: open },
   }
   const exports = {}
-  new Function('require', 'exports', compiled)(id => {
+  const document = { activeElement: null, addEventListener() {}, removeEventListener() {} }
+  new Function('require', 'exports', 'document', compiled)(id => {
     assert.ok(id in modules, `Unexpected dependency: ${id}`)
     return modules[id]
-  }, exports)
-  const node = type => ({ type, props: {}, children: [], parent: null })
+  }, exports, document)
+  const node = type => ({ type, props: {}, children: [], parent: null, focus() {} })
   const renderer = vue.createRenderer({
     createElement: node, createText: () => node('text'), createComment: () => node('comment'),
     setText() {}, setElementText() {},
@@ -43,12 +45,15 @@ function mount(name, native, open) {
   return { app, nodes: () => all(root) }
 }
 
-for (const name of ['GroupSidebar', 'AppUpdatePanel']) {
+// The desktop download link lives in the error dialog. The web download
+// link is still in settings, where desktop only offers update actions.
+for (const name of ['GroupSidebar', 'AppUpdateDialog']) {
   test(`${name}: desktop has one native opener and ignores clicks while pending`, async () => {
     let calls = 0, finish
     const { app, nodes } = mount(name, true, () => { calls++; return new Promise(resolve => { finish = resolve }) })
-    const button = nodes().find(n => n.type === 'button' && /github-link|release-link/.test(n.props.class))
-    assert.ok(button)
+    const buttons = nodes().filter(n => n.type === 'button' && /^(github-link\b|link$)/.test(n.props.class))
+    assert.equal(buttons.length, 1)
+    const [button] = buttons
     assert.equal(button.props.href, undefined)
     assert.equal(button.props.target, undefined)
     assert.equal(nodes().some(n => n.type === 'a' && n.props.href?.includes('github.com')), false)
@@ -68,7 +73,9 @@ for (const name of ['GroupSidebar', 'AppUpdatePanel']) {
     await second
     app.unmount()
   })
+}
 
+for (const name of ['GroupSidebar', 'AppUpdatePanel']) {
   test(`${name}: Web uses a normal link with no native click handler`, () => {
     const { app, nodes } = mount(name, false, () => assert.fail('Web must not invoke the native opener'))
     const links = nodes().filter(n => n.type === 'a' && n.props.href?.includes('github.com/oooing/rundock'))

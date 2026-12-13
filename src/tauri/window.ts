@@ -57,6 +57,11 @@ export async function openProjectReleases(): Promise<void> {
   await open('https://github.com/oooing/rundock/releases')
 }
 
+export async function recoverLegacyLinks(): Promise<string | null> {
+  if (!isTauri) return null
+  return invoke('recover_legacy_links')
+}
+
 /** Open a user-configured or repository http/https URL in the system browser. */
 export async function openExternalURL(url: string): Promise<void> {
   const trimmed = url.trim()

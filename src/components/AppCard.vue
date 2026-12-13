@@ -1,14 +1,7 @@
 <script lang="ts">
 import { reactive } from 'vue'
 
-export interface QuickExternalLink {
-  id: string
-  name: string
-  url: string
-}
-
 const PROJECT_NOTES_STORAGE_KEY = 'rundock.ui.projectNotes'
-const QUICK_LINKS_STORAGE_KEY = 'rundock.ui.quickLinks'
 function readProjectNotes(): Record<string, string> {
   try {
     const raw = JSON.parse(window.localStorage.getItem(PROJECT_NOTES_STORAGE_KEY) || 'null')
@@ -33,63 +26,6 @@ function saveProjectNote(appId: string, note: string) {
     /* Storage unavailable: keep session-only note without blocking UI. */
   }
 }
-
-function normalizeExternalUrl(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return ''
-  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`
-  try {
-    const parsed = new URL(withScheme)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
-    if (!parsed.hostname) return ''
-    return parsed.toString()
-  } catch {
-    return ''
-  }
-}
-
-function readQuickLinks(): Record<string, QuickExternalLink[]> {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(QUICK_LINKS_STORAGE_KEY) || 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const clean: Record<string, QuickExternalLink[]> = {}
-    for (const [appId, list] of Object.entries(raw)) {
-      if (!Array.isArray(list)) continue
-      const items: QuickExternalLink[] = []
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue
-        const name = typeof (item as any).name === 'string' ? (item as any).name.trim() : ''
-        const url = typeof (item as any).url === 'string' ? normalizeExternalUrl((item as any).url) : ''
-        const id = typeof (item as any).id === 'string' && (item as any).id ? (item as any).id : `${Date.now()}-${items.length}`
-        if (name && url) items.push({ id, name, url })
-      }
-      if (items.length) clean[appId] = items
-    }
-    return clean
-  } catch {
-    return {}
-  }
-}
-const quickLinksStore = reactive<Record<string, QuickExternalLink[]>>(readQuickLinks())
-function persistQuickLinks() {
-  try {
-    window.localStorage.setItem(QUICK_LINKS_STORAGE_KEY, JSON.stringify(quickLinksStore))
-  } catch {
-    /* Storage unavailable: keep session-only links without blocking UI. */
-  }
-}
-function addQuickLink(appId: string, name: string, url: string) {
-  const list = quickLinksStore[appId] ? [...quickLinksStore[appId]] : []
-  list.push({ id: `ql-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name, url })
-  quickLinksStore[appId] = list
-  persistQuickLinks()
-}
-function removeQuickLink(appId: string, linkId: string) {
-  const list = (quickLinksStore[appId] || []).filter(item => item.id !== linkId)
-  if (list.length) quickLinksStore[appId] = list
-  else delete quickLinksStore[appId]
-  persistQuickLinks()
-}
 </script>
 
 <script setup lang="ts">
@@ -99,6 +35,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { AppView, CloudBuildStatus, Group, ServiceRole } from '@/types'
 import type { CardGitSummary } from '@/utils/cardGit'
 import { useAppsStore } from '@/stores/apps'
+import { normalizeExternalUrl, quickLinksFor, saveQuickLinks } from '@/stores/quickLinks'
 import UiIcon from '@/components/UiIcon.vue'
 import { CARD_COLOR_PALETTE, getCardVisualStyle, normalizeHexColor } from '@/utils/cardColors'
 import { runningEffect, startingEffect } from '@/stores/motion'
@@ -405,7 +342,7 @@ interface DisplayQuickLink {
   auto: boolean
 }
 
-const customQuickLinks = computed(() => quickLinksStore[a.value.id] || [])
+const customQuickLinks = computed(() => quickLinksFor(a.value))
 const displayQuickLinks = computed<DisplayQuickLink[]>(() => {
   const items: DisplayQuickLink[] = []
   const seen = new Set<string>()
@@ -441,6 +378,7 @@ const addingInlineLink = ref(false)
 const linkNameDraft = ref('')
 const linkUrlDraft = ref('')
 const linkError = ref('')
+const savingLink = ref(false)
 const linkNameInput = ref<HTMLInputElement | null>(null)
 
 function toggleLinksMenu() {
@@ -460,7 +398,8 @@ function closeInlineLinkAdd() {
   addingInlineLink.value = false
   linkError.value = ''
 }
-function submitQuickLink() {
+async function submitQuickLink() {
+  if (savingLink.value) return
   const normalizedUrl = normalizeExternalUrl(linkUrlDraft.value)
   if (!normalizedUrl) {
     linkError.value = tr('请输入有效的 http/https 网址')
@@ -470,14 +409,30 @@ function submitQuickLink() {
   if (!name) {
     try { name = new URL(normalizedUrl).hostname.replace(/^www\./, '') } catch { name = normalizedUrl }
   }
-  addQuickLink(a.value.id, name, normalizedUrl)
-  linkNameDraft.value = ''
-  linkUrlDraft.value = ''
-  linkError.value = ''
-  addingInlineLink.value = false
+  savingLink.value = true
+  try {
+    const id = `ql-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    await saveQuickLinks(a.value, current => [...current, { id, name, url: normalizedUrl }])
+    linkNameDraft.value = ''
+    linkUrlDraft.value = ''
+    closeInlineLinkAdd()
+  } catch {
+    linkError.value = tr('外链未保存，请重试。')
+  } finally {
+    savingLink.value = false
+  }
 }
-function deleteQuickLinkItem(linkId: string) {
-  removeQuickLink(a.value.id, linkId)
+async function deleteQuickLinkItem(linkId: string) {
+  if (savingLink.value) return
+  savingLink.value = true
+  linkError.value = ''
+  try {
+    await saveQuickLinks(a.value, current => current.filter(link => link.id !== linkId))
+  } catch {
+    linkError.value = tr('外链未删除，请重试。')
+  } finally {
+    savingLink.value = false
+  }
 }
 function openQuickLink(url: string) {
   emit('open-external', url)
@@ -531,7 +486,22 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         </button>
         <ProjectLogo :src="logoURL" :variant="isStageIdle ? 'stage' : 'icon'" />
         <div class="title-block">
-          <h3 v-if="!editingName"><button ref="nameButton" type="button" class="name-trigger" :title="tr('单击修改名称')" @click="startRename">{{ a.name }}</button></h3>
+          <div v-if="!editingName" class="name-and-links">
+            <h3><button ref="nameButton" type="button" class="name-trigger" :title="tr('单击修改名称')" @click="startRename">{{ a.name }}</button></h3>
+            <div v-if="!isIdleEmpty && customQuickLinks.length" class="active-links" role="group" :aria-label="tr('直达外链')">
+              <button
+                v-for="link in customQuickLinks"
+                :key="link.id"
+                type="button"
+                class="active-link"
+                :aria-label="tr('打开外链「{0}」', [link.name])"
+                @click.stop="openQuickLink(link.url)"
+              >
+                <UiIcon name="globe" :size="15" />
+                <span class="active-link-label" aria-hidden="true">{{ link.name }}</span>
+              </button>
+            </div>
+          </div>
           <input v-else ref="nameInput" v-model="nameDraft" class="name-edit" :aria-label="tr('项目名称')" @keydown.enter.prevent="commitRename(true)" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename()" />
           <div v-if="cardDesign === 'watermark' && (gitVersion || gitDirtyCount > 0)" class="git-subline mono">
             <span v-if="gitVersion">{{ gitVersion }}</span>
@@ -586,7 +556,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         </div>
         <div class="inline-link-actions">
           <span v-if="linkError" class="link-error" role="alert">{{ linkError }}</span>
-          <button type="button" class="link-submit" @click="submitQuickLink">{{ tr('添加') }}</button>
+          <button type="button" class="link-submit" :disabled="savingLink" @click="submitQuickLink">{{ tr('添加') }}</button>
           <button type="button" class="link-cancel" :aria-label="tr('关闭')" @click="closeInlineLinkAdd"><UiIcon name="close" :size="12" /></button>
         </div>
       </div>
@@ -722,7 +692,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
               <div v-if="customQuickLinks.length" class="links-list">
                 <div v-for="item in customQuickLinks" :key="item.id" class="links-list-row">
                   <span class="links-list-name" :title="item.url">{{ item.name }}</span>
-                  <button type="button" class="links-del-btn" :title="tr('删除外链')" :aria-label="tr('删除外链')" @click.stop="deleteQuickLinkItem(item.id)"><UiIcon name="close" :size="13" /></button>
+                  <button type="button" class="links-del-btn" :disabled="savingLink" :title="tr('删除外链')" :aria-label="tr('删除外链')" @click.stop="deleteQuickLinkItem(item.id)"><UiIcon name="close" :size="13" /></button>
                 </div>
               </div>
               <p v-else class="links-empty-hint">{{ tr('暂无自定义外链') }}</p>
@@ -730,7 +700,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
                 <input v-model="linkNameDraft" class="link-input" maxlength="20" :placeholder="tr('名称（如 线上正式站）')" @keydown.enter.prevent="submitQuickLink" />
                 <input v-model="linkUrlDraft" class="link-input mono" :placeholder="tr('网址（如 https://...）')" @keydown.enter.prevent="submitQuickLink" />
                 <p v-if="linkError" class="link-error" role="alert">{{ linkError }}</p>
-                <button type="button" class="link-submit full" @click="submitQuickLink">{{ tr('添加外链') }}</button>
+                <button type="button" class="link-submit full" :disabled="savingLink" @click="submitQuickLink">{{ tr('添加外链') }}</button>
               </div>
             </div>
             <button :aria-expanded="colorMenuOpen" :aria-controls="`colors-${a.id}`" @click="toggleColorMenu"><UiIcon name="palette" :size="15" />{{ tr('卡片背景色') }}</button>
@@ -871,6 +841,51 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 .name-row h3, .name-row .name-edit { flex: 1; min-width: 0; }
 .name-row .name-trigger { display: block; width: 100%; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; }
 .name-row .name-trigger:hover:not(:disabled) { background: transparent; text-decoration: none; }
+.name-and-links { min-width: 0; max-width: 100%; }
+.name-and-links:has(.active-links) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+}
+.name-and-links:has(.active-links) h3 { flex: 0 1 auto; }
+.active-links { display: flex; flex-wrap: wrap; align-items: center; }
+.active-link {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0;
+  color: var(--card-link, var(--accent));
+  background: transparent;
+}
+.active-link:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  z-index: 3;
+}
+.active-link-label {
+  display: none;
+  pointer-events: none;
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 160px;
+  overflow-wrap: anywhere;
+  background: var(--bg-elev);
+  color: var(--text);
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.active-link:is(:hover, :focus-visible) .active-link-label { display: block; }
 
 .stage-version {
   position: absolute;
@@ -1131,15 +1146,18 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   background: transparent;
   color: var(--card-muted, var(--text-dim));
   font-size: 11.5px;
-  opacity: 0;
   transition: opacity 150ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, transform 150ms ease-out;
 }
 .quick-link-add.compact {
   width: 27px;
   padding: 0;
 }
-.quick-link-add:focus-visible {
-  opacity: 1;
+/* 仅在能可靠悬停的设备上收起入口，键盘聚焦时仍可见。 */
+@media (hover: hover) and (pointer: fine) {
+  .card:not(:hover) .quick-link-add:not(:focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 @media (prefers-reduced-motion: no-preference) {
   .quick-link-pill:active,
@@ -1148,14 +1166,12 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   }
 }
 @media (hover: hover) {
-  .card:hover .quick-link-add { opacity: 0.65; }
   .quick-link-pill:hover {
     background: color-mix(in srgb, var(--card-fg, #fff) 14%, transparent);
     border-color: color-mix(in srgb, var(--card-fg, #fff) 28%, transparent);
   }
   .quick-link-pill:hover .pill-ext { opacity: 0.9; }
   .quick-link-add:hover {
-    opacity: 1 !important;
     color: var(--card-fg, var(--text));
     border-style: solid;
     border-color: color-mix(in srgb, var(--card-fg, #fff) 26%, transparent);

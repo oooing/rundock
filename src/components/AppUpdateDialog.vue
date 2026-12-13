@@ -16,9 +16,14 @@ const actualVersion = computed(() => update.report?.currentVersion || currentVer
 const finished = computed(() => update.phase === 'finished')
 let previousFocus: HTMLElement | null = null
 const linkError = ref('')
+const openingReleases = ref(false)
 async function openReleases() {
+  if (openingReleases.value) return
+  openingReleases.value = true
+  linkError.value = ''
   try { await openProjectReleases() }
   catch { linkError.value = tr('未能打开 GitHub，请复制链接到浏览器查看。') }
+  finally { openingReleases.value = false }
 }
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismissAppUpdate() }
@@ -96,7 +101,7 @@ onUnmounted(() => {
         <details v-if="update.info?.notes"><summary>{{ tr('更新说明') }}</summary><pre>{{ update.info.notes }}</pre></details>
         <div v-if="update.error && !update.checkFailed && !update.report?.statusError" class="error" role="alert">
           {{ update.error }}
-          <button class="link" @click="openReleases">{{ tr('查看版本下载页') }} ↗</button>
+          <button class="link" :disabled="openingReleases" @click="openReleases">{{ tr('查看版本下载页') }} ↗</button>
           <p v-if="linkError">{{ linkError }} https://github.com/oooing/rundock/releases</p>
         </div>
       </div>

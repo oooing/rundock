@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "launcher-platform"
-version = "2.1.19"
+version = "2.1.20"
 dependencies = [
  "reqwest",
  "semver",

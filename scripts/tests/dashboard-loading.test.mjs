@@ -31,6 +31,7 @@ function mount(t) {
     '@/components/UiIcon.vue': { default: { render: () => null } },
     '@/components/AppCard.vue': { default: { props: ['app'], setup: props => () => vue.h('article', { class: 'fixture-card' }, props.app.name) } },
   }
+  modules['@/stores/appUpdate'] = compile(read('src/stores/appUpdate.ts'), { vue, '@tauri-apps/api/core': {} })
   const store = compile(read('src/stores/apps.ts'), modules).useAppsStore(pinia.createPinia())
   modules['@/utils/useCardDrag'] = compile(read('src/utils/useCardDrag.ts'), { vue, '@/i18n': modules['@/i18n'], './cardDrag': compile(read('src/utils/cardDrag.ts'), {}) })
   const { descriptor } = parse(read('src/views/Dashboard.vue'))

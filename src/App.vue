@@ -4,6 +4,7 @@ import { tr } from '@/i18n'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useConnectionStore } from '@/stores/connection'
 import { useAppsStore } from '@/stores/apps'
+import { loadQuickLinks } from '@/stores/quickLinks'
 import { useGroupsStore } from '@/stores/groups'
 import GroupSidebar from '@/components/GroupSidebar.vue'
 import GroupHeading from '@/components/GroupHeading.vue'
@@ -29,6 +30,7 @@ import {
   onFileDragDrop,
   onTauriEvent,
   openExternalURL,
+  recoverLegacyLinks,
   quitApp,
   showMainWindow,
 } from '@/tauri/window'
@@ -392,11 +394,18 @@ async function pollProjectRecovery() {
   await apps.refreshRecovering()
   if (recoveryPolling) recoveryTimer = setTimeout(pollProjectRecovery, 1000)
 }
+async function loadProjects() {
+  await apps.load()
+  if (apps.error) return
+  void loadQuickLinks(apps.apps, isTauriShell ? recoverLegacyLinks : undefined).then(complete => {
+    if (!complete) showToast(tr('部分外链数据无法读取，已保留原记录。'))
+  }).catch(() => showToast(tr('外链加载失败，请检查后台连接后重试。')))
+}
 let initialProjectsRequested = false
 watch(() => conn.sidecarReady, (ready) => {
   if (!ready || initialProjectsRequested) return
   initialProjectsRequested = true
-  void apps.load()
+  void loadProjects()
   void groups.load().catch((error) => {
     showToast(tr('分组加载失败：') + (error?.message || String(error)))
   })
@@ -496,7 +505,7 @@ onUnmounted(() => {
           :ready="conn.sidecarReady"
           :connection-error="conn.error"
           :load-error="apps.apps.length ? '' : apps.error"
-          @retry="apps.load()"
+          @retry="loadProjects"
           @start="handleStart($event)"
           @stop="handleStop($event)"
           @restart="handleRestart($event)"

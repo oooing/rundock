@@ -26,6 +26,7 @@ mod window_layout;
 mod desktop_exit;
 mod desktop_restart;
 mod project_picker;
+mod legacy_links;
 mod app_update;
 mod update_transaction;
 mod installer_process;
@@ -393,7 +394,7 @@ pub fn run() {
         })
         .plugin(tauri_plugin_shell::init())
         .manage(app_update::UpdateState::default())
-        .invoke_handler(tauri::generate_handler![sidecar_base, quit_app, system_locale, set_ui_language, project_picker::select_project_path, app_update::check_app_update, app_update::download_app_update, app_update::stage_app_update, app_update::install_app_update, app_update::update_install_plan, app_update::schedule_app_update, app_update::app_update_status, app_update::cancel_scheduled_update, app_update::retry_update_restore])
+        .invoke_handler(tauri::generate_handler![sidecar_base, quit_app, system_locale, set_ui_language, project_picker::select_project_path, legacy_links::recover_legacy_links, app_update::check_app_update, app_update::download_app_update, app_update::stage_app_update, app_update::install_app_update, app_update::update_install_plan, app_update::schedule_app_update, app_update::app_update_status, app_update::cancel_scheduled_update, app_update::retry_update_restore])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

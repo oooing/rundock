@@ -35,9 +35,12 @@ test('failed card has a direct icon button for this project log, outside collaps
     ...common, './UiIcon.vue': icon,
     '@/utils/serviceHealth': compile(read('src/utils/serviceHealth.ts'), common),
   }).default
+  const quickLinks = compile(read('src/stores/quickLinks.ts'), common)
+  const external = []
   const { descriptor } = parse(read('src/components/AppCard.vue'))
   const component = compile(compileScript(descriptor, { id: 'app-card-test', inlineTemplate: true }).content, {
     ...common, '@/components/UiIcon.vue': icon,
+    '@/stores/quickLinks': quickLinks,
     '@/api/base': { getBaseURL: () => 'http://127.0.0.1:17655' },
     './ProjectLogo.vue': { default: { props: ['src'], setup: props => () => vue.h('span', { class: 'project-logo', 'data-src': props.src }) } },
     '@/composables/useAppStartup': compile(read('src/composables/useAppStartup.ts'), common),
@@ -61,6 +64,7 @@ test('failed card has a direct icon button for this project log, outside collaps
   const fixture = vue.reactive({ id: 'failed-project', name: 'Fixture', status: 'failed',
     cardColor: '', entryScript: 'C:\\fixture\\start.bat', services: [], portHints: [3000,8000], lastUrl: 'http://localhost:3000' })
   const app = renderer.createApp(component, { app: fixture,
+    onOpenExternal: url => external.push(url),
     groups: [], onLog: id => calls.push(id), onOpenUrl: (id, url) => opened.push({ id, url }), onOpenDir: id => openedFolders.push(id) })
   try {
     const root=node('root');app.mount(root)
@@ -155,6 +159,19 @@ test('failed card has a direct icon button for this project log, outside collaps
     assert.equal(open.props.disabled, false)
     open.props.onClick()
     assert.deepEqual(opened, [{ id: fixture.id, url: 'http://localhost:9100/' }], 'open the verified page instead of the saved shortcut')
+    const link = { id: 'saved', name: '生产服', url: 'https://example.org:8443/code/ui/' }
+    common['@/api/http'].api.getSettings = async () => ({
+      ['rundock.ui.quickLinks.' + fixture.id]: JSON.stringify([link]),
+    })
+    common['@/api/http'].api.setSettings = async () => {}
+    await quickLinks.loadQuickLinks([fixture])
+    await vue.nextTick()
+    const shortcut = all(root).find(el => el.props.class === 'active-link')
+    assert.equal(shortcut.props['aria-label'], '打开外链「生产服」')
+    assert.ok(all(shortcut).some(el => el.props.class === 'active-link-label' && el.text === link.name))
+    shortcut.props.onClick({ stopPropagation() {} })
+    assert.deepEqual(external, [link.url])
+    assert.equal(opened.length, 1, 'custom links are separate from local services')
     fixture.services[0].webState = 'unavailable'
     await vue.nextTick()
     assert.ok(!all(root).some(el => el.type === 'a'))

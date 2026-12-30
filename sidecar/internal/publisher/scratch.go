@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 type scratchRecord struct {
@@ -55,7 +57,7 @@ func newScratchAt(temp, kind string) (*scratchWorkspace, error) {
 	if err := os.MkdirAll(registry, 0700); err != nil {
 		return nil, err
 	}
-	unpin, err := pinScratchDirectory(registry)
+	unpin, err := projectpath.PinDirectory(registry)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +109,7 @@ func (w *scratchWorkspace) cleanupContext(ctx context.Context) error {
 	if w.lease == nil {
 		return nil
 	}
-	unpin, err := pinScratchDirectory(filepath.Dir(w.registration))
+	unpin, err := projectpath.PinDirectory(filepath.Dir(w.registration))
 	if err == nil {
 		defer unpin()
 		err = removeScratchTree(ctx, w.Dir)
@@ -124,7 +126,7 @@ func (w *scratchWorkspace) cleanupContext(ctx context.Context) error {
 // removeScratchTree never follows a link, including a junction created by a
 // package manager. Pin each parent against replacement while removing children.
 func removeScratchTree(ctx context.Context, path string) error {
-	unpin, err := pinScratchDirectory(filepath.Dir(path))
+	unpin, err := projectpath.PinDirectory(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -143,8 +145,8 @@ func removeScratchEntry(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if before.IsDir() && !isPathLink(before) {
-		unpin, err := pinScratchDirectory(path)
+	if before.IsDir() && !projectpath.IsLink(before) {
+		unpin, err := projectpath.PinDirectory(path)
 		if err != nil {
 			return err
 		}
@@ -175,7 +177,7 @@ func removeScratchEntry(ctx context.Context, path string) error {
 	if err != nil || !os.SameFile(before, latest) {
 		return errors.New("temporary entry changed during cleanup")
 	}
-	if !isPathLink(latest) && latest.Mode().IsRegular() && latest.Mode().Perm()&0200 == 0 {
+	if !projectpath.IsLink(latest) && latest.Mode().IsRegular() && latest.Mode().Perm()&0200 == 0 {
 		if err := os.Chmod(path, latest.Mode().Perm()|0200); err != nil {
 			return err
 		}
@@ -188,7 +190,7 @@ func recoverScratch(ctx context.Context, temp string) (int, error) {
 	if _, err := os.Lstat(registry); errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
-	unpin, err := pinScratchDirectory(registry)
+	unpin, err := projectpath.PinDirectory(registry)
 	if err != nil {
 		return 0, err
 	}
@@ -212,7 +214,7 @@ func recoverScratch(ctx context.Context, temp string) (int, error) {
 		}
 		path := filepath.Join(registry, entry.Name())
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || isPathLink(info) || info.Size() > 1024 {
+		if err != nil || !info.Mode().IsRegular() || projectpath.IsLink(info) || info.Size() > 1024 {
 			continue
 		}
 		lease, err := os.OpenFile(path, os.O_RDWR, 0600)

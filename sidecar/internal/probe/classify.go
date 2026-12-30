@@ -56,6 +56,15 @@ var frontendBodyKW = []string{"/@vite/client", "@react-refresh", "/_next/static/
 var frontendLogKW = []string{"vite v", "webpack compiled", "ready in", "local: http"}
 var backendLogKW = []string{"uvicorn running", "started server on", "listening on", "django version", "flask", "gin-debug"}
 
+// WithHTTP merges response evidence with any script and log evidence.
+func (in ClassifyInput) WithHTTP(r *HealthResult) ClassifyInput {
+	if r != nil {
+		in.Headers = map[string]string{"Server": r.Server, "X-Powered-By": r.PoweredBy}
+		in.Title, in.BodyCT, in.Body = r.Title, r.ContentType, r.Body
+	}
+	return in
+}
+
 // Classify 纯函数:按置信度从高到低短路返回。
 func Classify(in ClassifyInput) (Role, Confidence) {
 	// 1. 启动脚本/端口日志的明确声明(高)

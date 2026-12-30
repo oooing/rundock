@@ -46,14 +46,11 @@ func TestClassifyTemplatesSecretsConflictsAndRetention(t *testing.T) {
 	if !byPath["tracked.txt"].SelectedDefault {
 		t.Fatalf("tracked should default selected: %+v", byPath["tracked.txt"])
 	}
-	targets, err := readScanTargets(repo, []string{".env.example", ".env"})
+	scan, err := scanCandidate(context.Background(), &releaseCandidate{Work: repo}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	findings, err := scanSensitiveContent(targets)
-	if err != nil {
-		t.Fatal(err)
-	}
+	findings := scan.findings
 	hasEnv, hasExample := false, false
 	for _, finding := range findings {
 		if finding.Path == ".env" {
@@ -507,4 +504,20 @@ func mutateCommand() string {
 		return "echo mutated>>src\\ok.go"
 	}
 	return "echo mutated >> src/ok.go"
+}
+
+func findMissingLocalDependencies(candidateRoot, sourceRoot string, selected []string, classifications []FileClassification) []DependencyFinding {
+	files := map[string][]string{}
+	for _, name := range selected {
+		rel := filepath.ToSlash(name)
+		raw, err := os.ReadFile(filepath.Join(candidateRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			continue
+		}
+		files[rel] = nil
+		if !looksBinary(raw) {
+			files[rel] = localImportSpecs(rel, string(raw))
+		}
+	}
+	return missingDependencies(candidateRoot, sourceRoot, selected, classifications, files)
 }

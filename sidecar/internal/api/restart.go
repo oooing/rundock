@@ -138,13 +138,10 @@ func (s *Server) restartEvidence(ctx context.Context, id string) (restartView, [
 	if s.runtimeMonitor == nil {
 		return v, nil, "", fmt.Errorf("运行状态检测尚未就绪")
 	}
-	if err = s.runtimeMonitor.refresh(ctx); err != nil {
+	snap, err := s.runtimeMonitor.fresh(ctx)
+	if err != nil {
 		return v, nil, "", fmt.Errorf("无法读取当前进程信息：%w", err)
 	}
-	m := s.runtimeMonitor
-	m.mu.RLock()
-	snap := m.snapshot
-	m.mu.RUnlock()
 	var self, parent recovery.Process
 	parentPID, _ := strconv.Atoi(os.Getenv("LAUNCHER_SUPERVISOR_PID"))
 	for _, p := range snap.Processes {

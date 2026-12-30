@@ -77,43 +77,33 @@ func (s *Server) portEvidence(ctx context.Context, id string) (portResolution, [
 		return result, nil, "", fmt.Errorf("app not found")
 	}
 	defer func() { s.cachePortDiagnosis(a, result) }()
-	if s.Manager.Registry.IsRunning(id) {
+	scope := recovery.ScopeOf(a)
+	same, pending, err := s.managedConflict(scope)
+	if err != nil {
+		return result, nil, "", err
+	}
+	if s.Manager.Registry.IsRunning(id) || same {
 		result.State, result.Message = "running", "项目已在运行，无需重复启动"
 		return result, nil, "", nil
 	}
-	for _, rt := range s.Manager.Registry.All() {
-		if !s.Manager.Registry.IsRunning(rt.AppID) {
-			continue
-		}
-		peer, err := s.Store.GetApp(rt.AppID)
-		if err != nil {
-			return result, nil, "", err
-		}
-		if peer != nil && recovery.SameProject(a.Cwd, peer.Cwd) {
-			result.State, result.Message = "running", "项目已在运行，无需重复启动"
-			return result, nil, "", nil
-		}
+	if pending {
+		result.Message = "此固定端口已有项目正在启动，请稍后重试。"
+		return result, nil, "", nil
 	}
 	if s.runtimeMonitor == nil {
 		return result, nil, "", nil
 	}
-	if err := s.runtimeMonitor.refresh(ctx); err != nil {
+	snapshot, err := s.runtimeMonitor.fresh(ctx)
+	if err != nil {
 		return result, nil, "", nil
 	}
-	s.runtimeMonitor.mu.RLock()
-	snapshot := s.runtimeMonitor.snapshot
-	s.runtimeMonitor.mu.RUnlock()
-	known, err := s.Store.ListLatestServicesByApp(id)
-	if err != nil {
-		return result, nil, "", err
-	}
-	observation := recovery.InspectRuntime(a, known, snapshot)
+	observation := snapshot.ObserveBindings(a, scope.Bindings)
 	result.State, result.Message = observation.State, observation.Message
 	result.ReservedPorts = append(result.ReservedPorts, observation.ReservedPorts...)
 	if observation.State == "running" {
 		return result, nil, "", nil
 	}
-	denied, dualStack, err := freshBindingEvidence(a, snapshot)
+	denied, dualStack, err := freshBindingEvidence(scope.Bindings, snapshot)
 	result.ReservedPorts = append(result.ReservedPorts, denied...)
 	if err != nil {
 		result.State, result.Message = "unknown", err.Error()

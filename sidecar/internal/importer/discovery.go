@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/entry"
 )
 
 type StartupOption struct {
@@ -43,7 +44,7 @@ func Discover(ctx context.Context, path string) (*Discovery, error) {
 	}
 	result := &Discovery{Root: root, Options: []StartupOption{}}
 	if !info.IsDir() {
-		if !supportedScript(root) {
+		if !entry.IsScript(root) {
 			return nil, fmt.Errorf("请选择 .bat、.cmd、.ps1 启动脚本，或项目文件夹")
 		}
 		result.Options = append(result.Options, StartupOption{Path: root, RelativePath: filepath.Base(root), Kind: "script", Recommended: true})
@@ -81,7 +82,7 @@ func Discover(ctx context.Context, path string) (*Discovery, error) {
 			return nil
 		}
 		option := StartupOption{Path: p, RelativePath: rel, Kind: "script", score: 10 - depth}
-		if supportedScript(p) {
+		if entry.IsScript(p) {
 			stem := strings.TrimSuffix(name, filepath.Ext(name))
 			for _, prefix := range []string{"安装", "卸载", "部署", "发布", "构建", "清理", "删除", "重置", "停止", "结束", "测试"} {
 				if strings.HasPrefix(stem, prefix) {
@@ -107,11 +108,13 @@ func Discover(ctx context.Context, path string) (*Discovery, error) {
 					option.score = 75 - depth*10
 				}
 			}
-			if strings.Contains(stem, "demo") || strings.Contains(stem, "演示") || strings.Contains(stem, "预览") {
+			if strings.Contains(stem, "demo") || strings.Contains(stem, "演示") ||
+				strings.Contains(stem, "预览") || strings.HasSuffix(stem, "测试") {
 				option.score -= 15
 			}
 		} else if name == "package.json" {
-			runner, script, e := packageStartup(p)
+			text, _ := entry.ReadText(p)
+			runner, script, e := packageStartup(p, text)
 			if e != nil || script == "" {
 				return nil
 			}
@@ -158,9 +161,6 @@ func Discover(ctx context.Context, path string) (*Discovery, error) {
 	}
 	return result, nil
 }
-func supportedScript(path string) bool {
-	return containsWord([]string{".bat", ".cmd", ".ps1"}, strings.ToLower(filepath.Ext(path)))
-}
 func containsWord(words []string, value string) bool {
 	for _, word := range words {
 		if word == value {
@@ -170,17 +170,12 @@ func containsWord(words []string, value string) bool {
 	return false
 }
 
-func packageStartup(path string) (string, string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", "", err
-	}
-	defer f.Close()
+func packageStartup(path, text string) (string, string, error) {
 	var pkg struct {
 		Scripts        map[string]string `json:"scripts"`
 		PackageManager string            `json:"packageManager"`
 	}
-	if err = json.NewDecoder(io.LimitReader(f, 1024*1024)).Decode(&pkg); err != nil {
+	if err := json.Unmarshal([]byte(text), &pkg); err != nil {
 		return "", "", err
 	}
 	runner := "npm"

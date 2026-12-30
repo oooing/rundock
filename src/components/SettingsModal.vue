@@ -31,7 +31,13 @@ async function load() {
 }
 
 async function exportConfig() {
-  const snap = await api.exportConfig()
+  let snap: ExportSnapshot
+  try {
+    snap = await api.exportConfig()
+  } catch (error) {
+    alert(error instanceof Error ? error.message : tr('操作失败，请重试'))
+    return
+  }
   const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -48,9 +54,8 @@ function importConfig() {
   input.onchange = async () => {
     const f = input.files?.[0]
     if (!f) return
-    const text = await f.text()
     try {
-      const snap = JSON.parse(text) as Partial<ExportSnapshot>
+      const snap = JSON.parse(await f.text()) as Partial<ExportSnapshot>
       const r = await api.importConfig(snap)
       alert(tr("导入完成：{0} 个应用，{1} 个分组", [r.apps, r.groups]))
       location.reload()

@@ -5,12 +5,15 @@ package recovery
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/launcher-sidecar/internal/probe"
 )
+
+var excludedQuery = make(probe.SystemQuery, 1)
 
 // netsh is read-only and its numeric rows are independent of display language.
 // Failure does not invent a reservation: fresh starts also probe actual binding.
@@ -19,9 +22,10 @@ func ReadExcludedRanges() []PortRange {
 	defer cancel()
 	result := []PortRange{}
 	for _, family := range []string{"ipv4", "ipv6"} {
-		cmd := exec.CommandContext(ctx, "netsh.exe", "interface", family, "show", "excludedportrange", "protocol=tcp")
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-		out, err := cmd.Output()
+		if ctx.Err() != nil {
+			break
+		}
+		out, err := excludedQuery.Output(ctx, "netsh.exe", "interface", family, "show", "excludedportrange", "protocol=tcp")
 		if err != nil {
 			continue
 		}

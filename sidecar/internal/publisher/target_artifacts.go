@@ -1,31 +1,34 @@
 package publisher
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"context"
 	"errors"
 	"fmt"
-	"github.com/launcher-sidecar/internal/store"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/projectpath"
+	"github.com/launcher-sidecar/internal/store"
 )
 
-func (s *Service) captureTargetArtifacts(run *store.ReleaseRun, target planTarget, workingDir string) error {
+func (s *Service) captureTargetArtifacts(ctx context.Context, run *store.ReleaseRun, target planTarget, workingDir string) error {
 	canonicalRoot, err := secureProjectPath(run.RepoRoot, ".", true)
 	if err != nil {
 		return err
 	}
 	seen := map[string]bool{}
-	count := 0
-	patterns := append([]string{}, target.Artifacts...)
-	for _, r := range target.ArtifactRules {
-		patterns = append(patterns, r.Pattern)
+	patterns := target.artifactPatterns()
+	if len(patterns) == 0 {
+		return nil
 	}
-	for _, pattern := range patterns {
-		pattern = strings.NewReplacer("${VERSION}", run.TargetVersion, "${TAG}", run.TagName).Replace(pattern)
+	buffer := make([]byte, 64*1024)
+	var captured []store.ReleaseArtifact
+	for _, raw := range patterns {
+		pattern := expandTargetValues(run, target, raw)
+		matcher := globPattern(pattern)
 		base := artifactWalkBase(workingDir, pattern)
 		if _, err := os.Stat(base); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -42,6 +45,9 @@ func (s *Service) captureTargetArtifacts(run *store.ReleaseRun, target planTarge
 			return errors.New("产物路径无效：" + err.Error())
 		}
 		err = filepath.WalkDir(base, func(path string, entry fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if walkErr != nil {
 				return walkErr
 			}
@@ -49,7 +55,7 @@ func (s *Service) captureTargetArtifacts(run *store.ReleaseRun, target planTarge
 			if linkErr != nil {
 				return linkErr
 			}
-			if isPathLink(linkInfo) {
+			if projectpath.IsLink(linkInfo) {
 				return errors.New("产物目录包含符号链接或目录联接")
 			}
 			entryRel, relErr := filepath.Rel(canonicalRoot, path)
@@ -63,43 +69,39 @@ func (s *Service) captureTargetArtifacts(run *store.ReleaseRun, target planTarge
 				return nil
 			}
 			relWorking, err := filepath.Rel(workingDir, path)
-			if err != nil || !globPattern(pattern).MatchString(filepath.ToSlash(relWorking)) {
+			if err != nil || !matcher.MatchString(filepath.ToSlash(relWorking)) {
 				return nil
 			}
-			relRepo, err := filepath.Rel(canonicalRoot, path)
-			if err != nil || relRepo == ".." || strings.HasPrefix(relRepo, ".."+string(filepath.Separator)) || seen[relRepo] {
+			if seen[entryRel] {
 				return nil
 			}
-			seen[relRepo] = true
-			count++
-			if count > 2000 {
+			seen[entryRel] = true
+			if len(seen) > 2000 {
 				return errors.New("产物文件超过 2000 个，请缩小产物匹配范围")
 			}
-			info, err := entry.Info()
+			digest, size, err := sourceDigest(ctx, path, buffer)
 			if err != nil {
 				return err
 			}
-			hash, err := hashArtifact(path)
-			if err != nil {
-				return err
-			}
-			return s.store.AddReleaseArtifact(run.ID, target.ID, filepath.ToSlash(relRepo), info.Size(), hash)
+			captured = append(captured, store.ReleaseArtifact{Path: filepath.ToSlash(entryRel), SizeBytes: size, SHA256: digest})
+			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
-	if len(target.Artifacts) > 0 && count == 0 {
+	if len(target.Artifacts) > 0 && len(captured) == 0 {
 		return errors.New(target.Name + " 未找到配置中声明的构建产物")
 	}
-	return nil
+	return s.store.ReplaceTargetArtifacts(ctx, run.ID, target.ID, captured)
 }
 
-func (s *Service) verifyFrozenTargetArtifacts(run *store.ReleaseRun, target planTarget) error {
+func (s *Service) verifyFrozenTargetArtifacts(ctx context.Context, run *store.ReleaseRun, target planTarget) error {
 	artifacts, err := s.store.ReleaseArtifacts(run.ID)
 	if err != nil {
 		return err
 	}
+	buffer := make([]byte, 64*1024)
 	found := 0
 	for _, artifact := range artifacts {
 		if artifact.TargetID != target.ID {
@@ -110,12 +112,11 @@ func (s *Service) verifyFrozenTargetArtifacts(run *store.ReleaseRun, target plan
 		if pathErr != nil {
 			return fmt.Errorf("%s 不可读取", artifact.Path)
 		}
-		info, statErr := os.Stat(path)
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() != artifact.SizeBytes {
+		hash, size, hashErr := sourceDigest(ctx, path, buffer)
+		if hashErr != nil || size != artifact.SizeBytes {
 			return fmt.Errorf("%s 的大小或类型与构建完成时不一致", artifact.Path)
 		}
-		hash, hashErr := hashArtifact(path)
-		if hashErr != nil || !strings.EqualFold(hash, artifact.SHA256) {
+		if !strings.EqualFold(hash, artifact.SHA256) {
 			return fmt.Errorf("%s 的内容与构建完成时不一致", artifact.Path)
 		}
 	}
@@ -144,17 +145,55 @@ func artifactWalkBase(workingDir, pattern string) string {
 	return filepath.Join(workingDir, base)
 }
 
-func hashArtifact(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
+func expandTargetValues(run *store.ReleaseRun, target planTarget, pattern string) string {
+	return strings.NewReplacer("${VERSION}", run.TargetVersion, "${TAG}", run.TagName, "${COMMIT_SHA}", run.CommitSHA, "${TARGET_ID}", target.ID).Replace(pattern)
+}
+
+type artifactMatch struct {
+	name string
+	file *store.ReleaseArtifact
+}
+
+// Apply the same frozen path and cardinality rules for local downloads,
+// delivery and recovery. Overlapping rules count independently but emit once.
+func matchedArtifacts(run *store.ReleaseRun, target planTarget, artifacts []*store.ReleaseArtifact) ([]artifactMatch, error) {
+	patterns := make([]string, len(target.ArtifactRules))
+	for i, rule := range target.ArtifactRules {
+		patterns[i] = expandTargetValues(run, target, rule.Pattern)
 	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return "", err
+	rules := compileArtifacts(patterns)
+	counts := make([]int, len(rules))
+	var matches []artifactMatch
+	for _, artifact := range artifacts {
+		if artifact.ReleaseRunID != run.ID || artifact.TargetID != target.ID {
+			continue
+		}
+		if !filepath.IsLocal(artifact.Path) || artifact.Path == "." || filepath.ToSlash(filepath.Clean(artifact.Path)) != artifact.Path || strings.ContainsAny(artifact.Path, "\\:\x00") {
+			return nil, errors.New("数据库捕获元数据无效")
+		}
+		rel, err := filepath.Rel(filepath.Clean(target.WorkingDir), filepath.FromSlash(artifact.Path))
+		name := filepath.ToSlash(rel)
+		if err != nil || name == "." || name == ".." || strings.HasPrefix(name, "../") {
+			return nil, errors.New("数据库捕获路径不属于目标目录")
+		}
+		selected := len(rules) == 0
+		for i, rule := range rules {
+			if rule.MatchString(name) {
+				counts[i]++
+				selected = true
+			}
+		}
+		if selected {
+			matches = append(matches, artifactMatch{name: name, file: artifact})
+		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	for i, rule := range target.ArtifactRules {
+		if counts[i] < rule.Min || counts[i] > rule.Max {
+			return nil, &Error{Code: "required_artifact_missing", Message: fmt.Sprintf("%s 必需产物 %s 需要 %d–%d 个，实际 %d 个", target.Name, patterns[i], rule.Min, rule.Max, counts[i])}
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].file.Path < matches[j].file.Path })
+	return matches, nil
 }
 
 func stepLabel(step string) string {

@@ -1,6 +1,9 @@
 package publisher
 
-import "github.com/launcher-sidecar/internal/store"
+import (
+	"github.com/launcher-sidecar/internal/releaseconfig"
+	"github.com/launcher-sidecar/internal/store"
+)
 
 const (
 	StrategyAuto   = "auto"
@@ -10,9 +13,10 @@ const (
 )
 
 type Error struct {
-	Code      string     `json:"code"`
-	Message   string     `json:"message"`
-	Preflight *Preflight `json:"preflight,omitempty"`
+	MergeReview *MergeReview `json:"mergeReview,omitempty"`
+	Code        string       `json:"code"`
+	Message     string       `json:"message"`
+	Preflight   *Preflight   `json:"preflight,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -57,6 +61,7 @@ const (
 )
 
 type FileClassification struct {
+	VersionGroups      []string `json:"versionGroups,omitempty"`
 	Path               string   `json:"path"`
 	OldPath            string   `json:"oldPath,omitempty"`
 	Status             string   `json:"status"`
@@ -118,6 +123,8 @@ type CheckResult struct {
 }
 
 type CandidateRequest struct {
+	MergeApproval       string                         `json:"mergeApproval,omitempty"`
+	SmartSync           bool                           `json:"smartSync,omitempty"`
 	SkipChecks          bool                           `json:"skipChecks,omitempty"`
 	StatusFingerprint   string                         `json:"statusFingerprint"`
 	SelectedPaths       []string                       `json:"selectedPaths"`
@@ -134,6 +141,7 @@ type CandidateRequest struct {
 }
 
 type CandidateView struct {
+	Sync               *ReleaseSync         `json:"sync,omitempty"`
 	ChecksSkipped      bool                 `json:"checksSkipped,omitempty"`
 	ID                 string               `json:"id"`
 	Fingerprint        string               `json:"fingerprint"`
@@ -160,6 +168,7 @@ type CommittedFileChange struct {
 type Preflight struct {
 	ManagedIgnores    *ManagedIgnorePolicy `json:"managedIgnores,omitempty"`
 	remoteTags        map[string]string
+	config            *releaseconfig.Config
 	RepoRoot          string                `json:"repoRoot"`
 	Branch            string                `json:"branch"`
 	HeadSHA           string                `json:"headSha"`
@@ -186,6 +195,7 @@ type Preflight struct {
 }
 
 type CreateRequest struct {
+	SmartSync                bool                           `json:"smartSync,omitempty"`
 	SkipChecks               bool                           `json:"skipChecks,omitempty"`
 	TargetVersion            string                         `json:"targetVersion"`
 	Versions                 []ReleaseVersionInput          `json:"versions"`
@@ -230,6 +240,9 @@ type RetryRequest struct {
 }
 
 type RunView struct {
+	CanRetry                  bool                      `json:"canRetry"`
+	RetryBlocked              string                    `json:"retryBlocked,omitempty"`
+	HasMoreLogs               bool                      `json:"hasMoreLogs"`
 	Deliveries                []*store.ReleaseDelivery  `json:"deliveries"`
 	Run                       *store.ReleaseRun         `json:"run"`
 	Targets                   []*store.ReleaseTargetRun `json:"targets"`

@@ -97,3 +97,38 @@ func TestInspectRuntimeIdentityAndPorts(t *testing.T) {
 		}
 	})
 }
+
+// An edit in the middle of a scan must affect only the next snapshot,
+// including edits that don't change either size or modification time.
+func TestSnapshotFreezesEndpointEvidence(t *testing.T) {
+	root := t.TempDir()
+	a := &store.App{ID: "shared", Cwd: root, EntryScript: filepath.Join(root, "start.cmd")}
+	write := func(port string) {
+		t.Helper()
+		script := "\ufeffrem rundock:open http://127.0.0.2:" + port + "/view?port=7700\n:: rundock:ready http://[::1]:3124/status\n"
+		if err := os.WriteFile(a.EntryScript, []byte(script), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("3123")
+	file, err := os.Stat(a.EntryScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := PrepareSnapshot(RuntimeSnapshot{Projects: []*store.App{a}, Processes: []Process{{PID: 22, Created: "1200", Executable: filepath.Join(root, "web.exe")}},
+		Listeners: []probe.PortListener{{PID: 22, Port: 3124}, {PID: 18, Port: 3123, Addr: "127.0.0.2:3123"}, {PID: 19, Port: 3125, Addr: "127.0.0.2:3125"}, {PID: 20, Port: 7700}}})
+	write("3125")
+	if err := os.Chtimes(a.EntryScript, file.ModTime(), file.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Observe(a); got.State != "running" || got.OpenURL != "http://127.0.0.2:3123/view?port=7700" || len(got.Conflicts) != 1 || got.Conflicts[0].PID != 18 {
+		t.Fatalf("mixed evidence %+v", got)
+	}
+	if got := PrepareSnapshot(s).Observe(a); got.State != "running" || got.OpenURL != "http://127.0.0.2:3125/view?port=7700" || len(got.Conflicts) != 1 || got.Conflicts[0].PID != 19 {
+		t.Fatalf("stale evidence %+v", got)
+	}
+	bindings := RequiredBindings(a)
+	if len(bindings) != 2 || bindings[0].Network != "tcp6" || bindings[0].Host != "::1" || bindings[1].Host != "127.0.0.2" {
+		t.Fatal(bindings)
+	}
+}

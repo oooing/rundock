@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -72,14 +71,15 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 	defer s.release(cand.RepoRoot)
 
 	cand.mu.Lock()
-	if err := s.validateCandidateBinding(ctx, cand, cand.Request); err != nil {
+	_, cfg, err := s.candidateBindingState(ctx, cand, cand.Request)
+	if err != nil {
 		cand.View.Status = CheckStale
 		cand.View.Accepted = false
 		cand.View.CanFormal = false
 		cand.mu.Unlock()
 		return nil, err
 	}
-	if cand.Request.SkipChecks || cand.View.Status == CheckCancelled {
+	if cand.Request.SkipChecks || (cand.mergeValidation != nil && !cand.SafetyReady) || cand.View.Status == CheckCancelled || len(cand.View.SensitiveFindings) > 0 || (cand.View.Status == CheckPassed && cand.View.Accepted) {
 		view := cloneView(cand.View)
 		cand.mu.Unlock()
 		return view, nil
@@ -88,18 +88,8 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 		cand.mu.Unlock()
 		return nil, &Error{Code: "release_in_progress", Message: "该候选版本正在检查"}
 	}
-	if len(cand.View.SensitiveFindings) > 0 {
-		view := cloneView(cand.View)
-		cand.mu.Unlock()
-		return view, nil
-	}
-	if cand.View.Status == CheckPassed && cand.View.Accepted {
-		view := cloneView(cand.View)
-		cand.mu.Unlock()
-		return view, nil
-	}
 	profiles := append([]releaseconfig.CheckProfile{}, cand.FrozenProfiles...)
-	profiles, versionErr := s.expandCandidateCheckVersions(ctx, cand, profiles)
+	profiles, versionErr := expandCandidateCheckVersions(cand, cfg, profiles)
 	if versionErr != nil {
 		cand.View.Status = CheckStale
 		cand.View.Accepted = false
@@ -113,7 +103,7 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 	// completed checks remain evidence; only unfinished or failed commands run.
 	for i := range results {
 		for _, previous := range cand.View.CheckResults {
-			if previous.ID == results[i].ID && previous.Status == CheckPassed {
+			if cand.mergeValidation == nil && previous.ID == results[i].ID && previous.Status == CheckPassed {
 				results[i] = previous
 				break
 			}
@@ -132,7 +122,13 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 	for _, profile := range profiles {
 		profileByID[profile.ID] = profile
 	}
+	mergeFailed := false
 	for i := range results {
+		if mergeFailed && (cand.mergeValidation != nil || strings.HasPrefix(results[i].ID, "rundock:merge-")) {
+			results[i].Status = CheckUnverified
+			results[i].Reason = "前一项合并验证未通过，尚未执行。"
+			continue
+		}
 		if results[i].Status == CheckPassed || results[i].Status == CheckSkipped || results[i].Status == CheckUnverified {
 			continue
 		}
@@ -147,7 +143,14 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 		if command == nil {
 			command = runProfileCommand
 		}
-		status, logText, reason := command(runCtx, cand.Work, profile)
+		cand.mu.Lock()
+		results[i].Status = CheckRunning
+		cand.View.CheckResults = withAutomatic()
+		cand.mu.Unlock()
+		status, logText, reason := runCandidateProfile(runCtx, cand, profile, command)
+		if (strings.HasPrefix(profile.ID, "rundock:merge-") || (cand.mergeValidation != nil && profile.Required)) && status != CheckPassed {
+			mergeFailed = true
+		}
 		results[i].Status = status
 		results[i].Log = redactSensitiveLog(logText)
 		results[i].Reason = reason
@@ -172,8 +175,10 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 	mutated := false
 	var staleErr error
 	if runCtx.Err() == nil {
-		mutated = validateCandidateBytes(cand) != nil
-		staleErr = s.validateCandidateBinding(ctx, cand, cand.Request)
+		staleErr = s.validateCandidateBinding(runCtx, cand, cand.Request)
+		if staleErr != nil && runCtx.Err() == nil {
+			mutated = validateCandidateBytes(runCtx, cand) != nil
+		}
 	}
 	cand.mu.Lock()
 	defer cand.mu.Unlock()
@@ -218,31 +223,25 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 			}
 		}
 	}
+	cand.View.Accepted, cand.View.CanFormal = false, false
 	switch {
 	case cancelled || runCtx.Err() != nil || cand.View.Status == CheckCancelled:
 		cand.View.Status = CheckCancelled
-		cand.View.Accepted = false
-		cand.View.CanFormal = false
 	case failed:
 		cand.View.Status = CheckFailed
-		cand.View.Accepted = false
-		cand.View.CanFormal = false
 	case blocked:
 		cand.View.Status = CheckBlocked
-		cand.View.Accepted = false
-		cand.View.CanFormal = false
-	case unverified || pendingRequired || applicable == 0:
+	case unverified || pendingRequired || applicable == 0 ||
+		(cand.View.Sync != nil && cand.View.Sync.Resolution != nil && len(cand.View.Sync.Resolution.Conflicts) > 0 && !resolutionChecksPassed(cand.View.Sync.Resolution, results)):
 		cand.View.Status = CheckUnverified
-		cand.View.Accepted = false
-		cand.View.CanFormal = false
 	default:
 		cand.View.Status = CheckPassed
 		cand.View.CanFormal = cand.SafetyReady && len(cand.View.SensitiveFindings) == 0 && !hasBlockingDependency(cand.View.DependencyFindings)
-		cand.View.Accepted = cand.Intent == IntentFormal && cand.View.CanFormal && cand.View.Status == CheckPassed
+		cand.View.Accepted = cand.Intent == IntentFormal && cand.View.CanFormal
 	}
 	if cand.Intent == IntentSaveProgress && len(cand.View.SensitiveFindings) == 0 && cand.View.Status != CheckCancelled {
 		cand.View.CanSaveProgress = true
-		if cand.View.Status != CheckFailed && cand.View.Status != CheckCancelled {
+		if cand.View.Status != CheckFailed {
 			cand.View.Status = "ready"
 		}
 		cand.View.Accepted = false
@@ -252,8 +251,21 @@ func (s *Service) RunCandidateChecks(ctx context.Context, appID, candidateID str
 
 func cloneView(view CandidateView) *CandidateView {
 	out := view
+	if view.Sync != nil {
+		snapshot := *view.Sync
+		snapshot.Versions = append([]SyncVersion{}, view.Sync.Versions...)
+		if view.Sync.Resolution != nil {
+			resolution := *view.Sync.Resolution
+			resolution.requiredChecks = append([]string(nil), resolution.requiredChecks...)
+			resolution.Conflicts = append([]string{}, resolution.Conflicts...)
+			resolution.Pages = append([]RepairedPage{}, resolution.Pages...)
+			snapshot.Resolution = &resolution
+		}
+		out.Sync = &snapshot
+	}
 	out.Classifications = append([]FileClassification{}, view.Classifications...)
 	for i := range out.Classifications {
+		out.Classifications[i].VersionGroups = append([]string(nil), view.Classifications[i].VersionGroups...)
 		out.Classifications[i].Reasons = append([]string{}, view.Classifications[i].Reasons...)
 		out.Classifications[i].Sources = append([]string{}, view.Classifications[i].Sources...)
 		out.Classifications[i].RuleIDs = append([]string{}, view.Classifications[i].RuleIDs...)
@@ -264,35 +276,6 @@ func cloneView(view CandidateView) *CandidateView {
 	out.CheckResults = append([]CheckResult{}, view.CheckResults...)
 	out.Warnings = append([]string{}, view.Warnings...)
 	return &out
-}
-
-func snapshotCandidateBytes(work string) (map[string][]byte, error) {
-	files, err := listCandidateFiles(work)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string][]byte{}
-	for _, rel := range files {
-		raw, err := os.ReadFile(filepath.Join(work, filepath.FromSlash(rel)))
-		if err != nil {
-			return nil, err
-		}
-		out[rel] = append([]byte(nil), raw...)
-	}
-	return out, nil
-}
-
-func sameByteMaps(a, b map[string][]byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for key, value := range a {
-		other, ok := b[key]
-		if !ok || !bytes.Equal(value, other) {
-			return false
-		}
-	}
-	return true
 }
 
 func runProfileCommand(ctx context.Context, candidateRoot string, profile releaseconfig.CheckProfile) (status, logText, reason string) {
@@ -323,8 +306,22 @@ func runProfileCommand(ctx context.Context, candidateRoot string, profile releas
 	cmd := exec.Command(name, args...)
 	cmd.Dir = cwd
 	cmd.Env = scratchEnvironment(sanitizedCheckEnv(), workspace.Dir)
+	if runtime.GOOS == "windows" && strings.HasPrefix(profile.ID, "rundock:merge-") {
+		// Tests may create a nested Git repository below a long temporary path.
+		// Keep this override local to the check process and its children.
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.longpaths", "GIT_CONFIG_VALUE_0=true")
+	}
+	if extra, ok := ctx.Value(mergeCheckEnvKey{}).([]string); ok {
+		cmd.Env = append(cmd.Env, extra...)
+	}
 	prepareCheckProcess(cmd)
-	output := &limitedBuffer{max: maxCheckLogBytes}
+	var output interface {
+		Write([]byte) (int, error)
+		String() string
+	} = &limitedBuffer{max: maxCheckLogBytes}
+	if strings.HasPrefix(profile.ID, "rundock:merge-") {
+		output = &buildOutputBuffer{max: maxCheckLogBytes}
+	}
 	cmd.Stdout = output
 	cmd.Stderr = output
 	if err := cmd.Start(); err != nil {

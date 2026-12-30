@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,6 +14,39 @@ import (
 	"github.com/launcher-sidecar/internal/store"
 )
 
+// Stream a complete worktree at a time so the dashboard can render early.
+func (s *Server) handleGitSummaries(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := readJSON(r, &body); err != nil || len(body.IDs) == 0 {
+		writeError(w, http.StatusBadRequest, "project IDs required")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-store")
+	encoder := json.NewEncoder(w)
+	started := false
+	err := s.Publisher.DashboardGit(r.Context(), body.IDs, func(result map[string]publisher.CardGit) error {
+		started = true
+		if err := encoder.Encode(result); err != nil {
+			return err
+		}
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		return nil
+	})
+	if err != nil && !started && r.Context().Err() == nil {
+		writeError(w, http.StatusInternalServerError, "无法读取项目版本")
+	}
+}
+
 func writePublisherError(w http.ResponseWriter, err error) {
 	if pe, ok := err.(*publisher.Error); ok {
 		status := http.StatusBadRequest
@@ -22,6 +56,9 @@ func writePublisherError(w http.ResponseWriter, err error) {
 			status = http.StatusConflict
 		}
 		body := map[string]any{"error": pe.Message, "code": pe.Code}
+		if pe.MergeReview != nil {
+			body["mergeReview"] = pe.MergeReview
+		}
 		if pe.Preflight != nil {
 			body["preflight"] = pe.Preflight
 		}
@@ -57,6 +94,28 @@ func (s *Server) handleReleasePreflight(w http.ResponseWriter, r *http.Request, 
 		})
 	}
 	writeJSON(w, http.StatusOK, pf)
+}
+
+func (s *Server) handleReleaseBranchSync(w http.ResponseWriter, r *http.Request, appID string) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.allowLocalOperation(w, r) {
+		return
+	}
+	var body publisher.BranchSyncRequest
+	r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	result, err := s.Publisher.SyncBranch(r.Context(), appID, body)
+	if err != nil {
+		writePublisherError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleReleaseUnstage(w http.ResponseWriter, r *http.Request, appID string) {
@@ -352,7 +411,7 @@ func (s *Server) handleReleaseDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since, _ := strconv.ParseInt(r.URL.Query().Get("sinceLogId"), 10, 64)
-	view, err := s.Publisher.GetRun(runID, since)
+	view, err := s.Publisher.RunView(run, since)
 	if err != nil {
 		writePublisherError(w, err)
 		return

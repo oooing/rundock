@@ -3,7 +3,6 @@ package publisher
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/launcher-sidecar/internal/releaseconfig"
 	"github.com/launcher-sidecar/internal/store"
@@ -56,17 +55,16 @@ func (s *Service) sealUndeliveredLocalArtifacts(ctx context.Context, run *store.
 		if err != nil {
 			return fail(err)
 		}
-		targetRun := *run
+		targetRun := plan.targetRun(run, target)
 		targetRun.RepoRoot = root
-		if version, ok := plan.releaseVersionForGroup(target.VersionGroup); ok {
-			targetRun.TargetVersion, targetRun.TagName = version.TargetVersion, version.TagName
-		}
 		if candidate != nil {
-			if err := validateCandidateBytes(candidate); err != nil {
+			if err := validateCandidateBytes(ctx, candidate); err != nil {
 				return fail(&Error{Code: "build_changed_tree", Message: "冻结的候选源码已变化，已停止保存本地产物"})
 			}
 		}
-		_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", "local_saving", "", "", true, false)
+		if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", "local_saving", "", "", true, false); err != nil {
+			return err
+		}
 		for _, verification := range target.Verification {
 			var baseline worktreeSnapshot
 			if candidate == nil {
@@ -76,25 +74,11 @@ func (s *Service) sealUndeliveredLocalArtifacts(ctx context.Context, run *store.
 					return fail(&Error{Code: "git_status_failed", Message: "无法确认产物验证前的仓库状态"})
 				}
 			}
-			s.log(run.ID, "event", target.Name+"：验证 "+verification.Name)
-			seconds := verification.TimeoutSeconds
-			if seconds == 0 {
-				seconds = 600
-			}
-			verifyCtx, cancel := commandContext(ctx, time.Duration(seconds)*time.Second)
-			out, commandErr := runTargetCommand(verifyCtx, s.targetRunner, working, expandTargetCommand(verification.Command, &targetRun, plan, target))
-			cancel()
-			if strings.TrimSpace(out) != "" {
-				s.log(run.ID, "stdout", target.Name+"\n"+truncateTargetOutput(redactSensitiveLog(out)))
-			}
-			if err := ctx.Err(); err != nil {
+			if err := s.verifyArtifactCommand(ctx, &targetRun, target, working, verification); err != nil {
 				return fail(err)
 			}
-			if commandErr != nil {
-				return fail(&Error{Code: "artifact_verification_failed", Message: target.Name + " 的产物验证失败：" + verification.Name})
-			}
 			if candidate != nil {
-				if err := validateCandidateBytes(candidate); err != nil {
+				if err := validateCandidateBytes(ctx, candidate); err != nil {
 					return fail(&Error{Code: "build_changed_tree", Message: "产物验证修改了冻结的候选源码，已停止保存"})
 				}
 			} else {
@@ -102,10 +86,7 @@ func (s *Service) sealUndeliveredLocalArtifacts(ctx context.Context, run *store.
 				if err != nil {
 					return fail(&Error{Code: "git_status_failed", Message: "无法确认产物验证后的仓库状态"})
 				}
-				allowed := targetArtifactPatterns(target)
-				for i := range allowed {
-					allowed[i] = expandTargetCommand(allowed[i], &targetRun, plan, target)
-				}
+				allowed := expandedArtifactPatterns(&targetRun, plan, target)
 				if ok, changed := verifyBuildSideEffects(baseline, after, allowed); !ok {
 					return fail(&Error{Code: "build_changed_tree", Message: "产物验证修改了未声明的仓库文件：" + strings.Join(changed, "、")})
 				}

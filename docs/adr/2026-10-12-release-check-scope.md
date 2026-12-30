@@ -18,7 +18,7 @@
 
 ## 文件选择
 
-项目配置和已确认的人工选择优先。已跟踪文件继续按原有规则处理，不按目录排除历史代码。未跟踪的根目录 artifacts/、outputs/、reports/ 默认仅留本机；src/artifacts/、artifacts-old/ 等不匹配。需要共享时可以明确纳入。
+项目配置和已确认的人工选择优先。根目录 artifacts/、outputs/、reports/、demo/、demos/ 下的改动默认仅留本机。已跟踪的文件保留上次提交的内容，需要共享新改动时可以明确纳入。src/artifacts/、artifacts-old/ 等不匹配。其他已跟踪文件的改动默认纳入候选版本。
 
 不修改其他项目的 .gitignore，不删除备份，不自动复制未选文件或敏感文件。
 

@@ -4,7 +4,6 @@ package proc
 
 import (
 	"context"
-	"fmt"
 )
 
 // StartWithConPTY 非 Windows：不支持 ConPTY，回退到普通 Start。
@@ -14,8 +13,10 @@ func StartWithConPTY(ctx context.Context, pc *PreparedCommand, onLine func(line 
 	return Start(ctx, pc, onLine, onLine)
 }
 
-// closeConPTY 非 Windows 空实现。
-func closeConPTY(s interface{}) {}
-
-// waitConPTY 非 Windows 不会走到（pty 为 nil）。
-func waitConPTY(s interface{}) (int, error) { return -1, fmt.Errorf("not conpty") }
+// StartWithOutput keeps the non-Windows stdout/stderr fallback.
+func StartWithOutput(ctx context.Context, pc *PreparedCommand, onLines func([]string)) (*Handle, error) {
+	if onLines == nil {
+		return StartWithConPTY(ctx, pc, nil)
+	}
+	return StartWithConPTY(ctx, pc, func(line string) { onLines([]string{line}) })
+}

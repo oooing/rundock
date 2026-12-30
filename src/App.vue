@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { tr } from '@/i18n'
 
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { type Component, computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useConnectionStore } from '@/stores/connection'
 import { useAppsStore } from '@/stores/apps'
 import { loadQuickLinks } from '@/stores/quickLinks'
@@ -14,14 +14,12 @@ import ConfirmCard from '@/components/ConfirmCard.vue'
 import AddProjectWizard from '@/components/AddProjectWizard.vue'
 import ProjectDropPreview from '@/components/ProjectDropPreview.vue'
 import LogDrawer from '@/components/LogDrawer.vue'
-import SettingsModal from '@/components/SettingsModal.vue'
 import AppUpdateDialog from '@/components/AppUpdateDialog.vue'
 import HelpModal from '@/components/HelpModal.vue'
 import CloseDialog from '@/components/CloseDialog.vue'
 import QuitConfirm from '@/components/QuitConfirm.vue'
-import ReleaseModal from '@/components/ReleaseModal.vue'
 import CloudBuildAlerts from '@/components/CloudBuildAlerts.vue'
-import { appUpdate, prepareStartupUpdate } from '@/stores/appUpdate'
+import { appUpdate, prepareStartupUpdate, projectRecovery } from '@/stores/appUpdate'
 import { readReleaseSession, rememberReleaseSession } from '@/utils/releaseSession'
 import { api } from '@/api/http'
 import {
@@ -34,7 +32,7 @@ import {
   quitApp,
   showMainWindow,
 } from '@/tauri/window'
-import { summarizePreflight, type CardGitSummary } from '@/utils/cardGit'
+import { useCardGit } from '@/composables/useCardGit'
 import type { CloudBuildStatus, ImportCandidate, PendingOp } from '@/types'
 
 const conn = useConnectionStore()
@@ -60,59 +58,50 @@ const cloudDetailsApp = computed(() => apps.apps.find(app => app.id === cloudDet
 const initialImportPath = ref('')
 const logAppId = ref<string | null>(null)
 const releaseAppId = ref<string | null>(readReleaseSession()?.appId || null)
-const gitSummaries = ref<Record<string, CardGitSummary>>({})
-const gitSummaryChecked = new Set<string>()
-const gitSummaryQueue: string[] = []
-let gitSummaryRunning = 0
+const { gitSummaries, refreshGit } = useCardGit(() => conn.sidecarReady, () => apps.apps)
 
-async function loadGitSummary(appId: string) {
-  try {
-    const pf = await api.releasePreflight(appId, false)
-    gitSummaries.value = { ...gitSummaries.value, [appId]: summarizePreflight(pf) }
-  } catch {
-    /* Non-Git projects or unavailable sidecar: silently keep empty summary. */
-  }
+// Keep the dashboard and log drawer ready immediately. Load infrequently
+// used dialogs on first open, and leave their actions retryable on failure.
+function lazyDialog<T extends Component>(loader: () => Promise<{ default: T }>, dismiss: () => void) {
+  return defineAsyncComponent<T>({
+    loader,
+    onError(_error, retry, fail, attempts) {
+      if (attempts === 1) retry()
+      else fail()
+    },
+    errorComponent: {
+      inheritAttrs: false,
+      setup() {
+        onMounted(() => {
+          dismiss()
+          showToast(tr('操作失败，请重试'))
+        })
+        return () => null
+      },
+    },
+  })
 }
 
-function drainGitSummaryQueue() {
-  while (gitSummaryRunning < 2 && gitSummaryQueue.length > 0) {
-    const nextId = gitSummaryQueue.shift()!
-    gitSummaryRunning++
-    void loadGitSummary(nextId).finally(() => {
-      gitSummaryRunning--
-      drainGitSummaryQueue()
-    })
-  }
+const SettingsModal = lazyDialog(() => import('@/components/SettingsModal.vue'), () => { showSettings.value = false })
+const ReleaseModal = lazyDialog(() => import('@/components/ReleaseModal.vue'), () => { releaseAppId.value = null })
+
+function closeRelease() {
+  releaseAppId.value = null
+  rememberReleaseSession(null)
+  refreshGit()
 }
 
-function enqueueGitSummary(appId: string, force = false) {
-  if (!conn.sidecarReady) return
-  if (!force && gitSummaryChecked.has(appId)) return
-  gitSummaryChecked.add(appId)
-  if (!gitSummaryQueue.includes(appId)) gitSummaryQueue.push(appId)
-  drainGitSummaryQueue()
-}
-
-watch(
-  () => [conn.sidecarReady, apps.apps.map(a => a.id).join(',')],
-  () => {
-    if (!conn.sidecarReady) return
-    for (const app of apps.apps) enqueueGitSummary(app.id)
-  },
-  { immediate: true },
-)
-
-watch(releaseAppId, (appId, prevAppId) => {
+watch(releaseAppId, (appId) => {
+  if (!appId) return // Only an explicit close should clear a saved run.
   const saved = readReleaseSession()
-  rememberReleaseSession(appId ? (saved?.appId === appId ? saved : { appId }) : null)
-  if (!appId && prevAppId) enqueueGitSummary(prevAppId, true)
+  if (saved?.appId !== appId) rememberReleaseSession({ appId })
 }, { flush: 'sync' })
 
 async function handleOpenExternal(url: string) {
   try {
     await openExternalURL(url)
   } catch (e: any) {
-    showToast(e?.message || tr('打开外链失败'), 4000, 'error')
+    showToast(e?.message || tr('打开链接失败'), 4000, 'error')
   }
 }
 const dragOver = ref(false)
@@ -125,7 +114,6 @@ function imported(name: string) {
   void nextTick(() => { if (projectContent.value) projectContent.value.scrollTop = 0 })
   showToast(tr('「{0}」已导入', [name]), 2500, 'success')
 }
-let unlistenFileDragDrop: (() => void) | null = null
 
 // 启动/重启时脚本风险变化需确认：记下待执行的 op + appId + 最新候选。
 // 与导入用的 candidate 互斥（不会同时出现，但语义独立，避免互相覆盖）。
@@ -175,6 +163,14 @@ function onContentDragLeave(e: DragEvent) {
   const rect = projectContent.value?.getBoundingClientRect()
   if (rect && e.clientX > rect.left && e.clientX < rect.right && e.clientY > rect.top && e.clientY < rect.bottom) return
   dragOver.value = false
+}
+
+async function cardAction(action: Promise<unknown>) {
+  try {
+    await action
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : tr('操作失败，请重试'), 5000, 'error')
+  }
 }
 
 async function handleReorder(order: string[]) {
@@ -314,92 +310,90 @@ type ToastKind = 'success' | 'error' | 'info' | 'warn'
 interface Toast { id: number; msg: string; kind: ToastKind }
 const toasts = ref<Toast[]>([])
 let toastSeq = 0
-let toastTimer: ReturnType<typeof setTimeout> | undefined
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
 function showToast(msg: string, ms = 4000, kind: ToastKind = 'error') {
   const t: Toast = { id: ++toastSeq, msg, kind }
   toasts.value = [...toasts.value, t]
   // 超时自动移除（按 id 精确移除，避免多个 toast 互相干扰）
-  setTimeout(() => dismissToast(t.id), ms)
+  toastTimers.set(t.id, setTimeout(() => dismissToast(t.id), ms))
 }
 function dismissToast(id: number) {
+  clearTimeout(toastTimers.get(id))
+  toastTimers.delete(id)
   toasts.value = toasts.value.filter((t) => t.id !== id)
 }
 function toastIcon(kind: ToastKind): string {
   return ({ success: '✓', error: '✕', info: 'ℹ', warn: '⚠' } as const)[kind]
 }
 
-async function handleStart(id: string) {
-  const name = apps.apps.find(a => a.id === id)?.name || id
+function handleStart(id: string) { return launch(id, 'start') }
+function handleRestart(id: string) { return launch(id, 'restart') }
+
+async function launch(id: string, op: PendingOp, confirmed?: ImportCandidate) {
+  const name = apps.findApp(id)?.name || id
+  const restart = op === 'restart'
   try {
-    const r = await apps.start(id)
-    if (r.confirmation) {
-      // 脚本风险变化：记下待执行操作，弹 ConfirmCard
-      pending.value = { id, op: 'start', candidate: r.confirmation.candidate }
-    } else {
-      if (r.configUpdatedToast) showToast(tr("脚本配置已自动更新，正在启动…"), 3000, 'info')
-      else showToast(tr("「{0}」已开始启动", [name]), 2500, 'success')
+    const result = await apps[op](id, confirmed?.scriptHash)
+    if (result.confirmation) {
+      pending.value = { id, op, candidate: result.confirmation.candidate }
+      return
     }
-  } catch (e: any) { showToast(tr("启动失败：") + (e?.message || e), 5000, 'error') }
+    if (confirmed) pending.value = null
+    if (result.configUpdatedToast) {
+      showToast(confirmed ? tr('脚本配置已自动更新，正在继续…') : restart
+        ? tr('脚本配置已自动更新，正在重启…') : tr('脚本配置已自动更新，正在启动…'), 3000, 'info')
+    } else {
+      showToast(confirmed ? tr('「{0}」已{1}', [name, restart ? tr('重启') : tr('启动')]) : restart
+        ? tr('「{0}」正在重启', [name]) : tr('「{0}」已开始启动', [name]), 2500, 'success')
+    }
+  } catch (e: any) {
+    if (confirmed) pending.value = null
+    const label = confirmed ? (restart ? tr('重启') : tr('启动')) + tr('失败：')
+      : restart ? tr('重启失败：') : tr('启动失败：')
+    showToast(label + (e?.message || e), 5000, 'error')
+  }
 }
+
 async function handleStop(id: string) {
-  const name = apps.apps.find(a => a.id === id)?.name || id
+  const name = apps.findApp(id)?.name || id
   try {
     await apps.stop(id)
     showToast(tr("「{0}」已停止", [name]), 2500, 'success')
   } catch (e: any) { showToast(tr("停止失败：") + (e?.message || e), 5000, 'error') }
 }
-async function handleRestart(id: string) {
-  const name = apps.apps.find(a => a.id === id)?.name || id
-  try {
-    const r = await apps.restart(id)
-    if (r.confirmation) {
-      pending.value = { id, op: 'restart', candidate: r.confirmation.candidate }
-    } else {
-      if (r.configUpdatedToast) showToast(tr("脚本配置已自动更新，正在重启…"), 3000, 'info')
-      else showToast(tr("「{0}」正在重启", [name]), 2500, 'success')
-    }
-  } catch (e: any) { showToast(tr("重启失败：") + (e?.message || e), 5000, 'error') }
-}
-
-// ConfirmCard（脚本变更确认）：用户确认 → 携带哈希重试原 start/restart 操作。
-// 期间脚本若再次变化，后端会再次返回 409，这里把最新候选换上继续展示。
-async function confirmPending() {
+function confirmPending() {
   const p = pending.value
-  if (!p) return
-  const name = apps.apps.find(a => a.id === p.id)?.name || p.id
-  try {
-    const r = await apps.resumeAfterConfirm(p.id, p.op, p.candidate.scriptHash)
-    if (r.confirmation) {
-      // 期间脚本又变了：更新候选，继续展示
-      pending.value = { ...p, candidate: r.confirmation.candidate }
-      return
-    }
-    pending.value = null
-    if (r.configUpdatedToast) showToast(tr("脚本配置已自动更新，正在继续…"), 3000, 'info')
-    else showToast(tr("「{0}」已{1}", [name, p.op === 'restart' ? tr("重启") : tr("启动")]), 2500, 'success')
-  } catch (e: any) {
-    showToast((p.op === 'restart' ? tr("重启") : tr("启动")) + tr("失败：") + (e?.message || e), 5000, 'error')
-    pending.value = null
-  }
+  if (p && !apps.operationBusy[p.id]) return launch(p.id, p.op, p.candidate)
 }
 function cancelPending() {
   pending.value = null
 }
 
 let startupUpdateTimer: ReturnType<typeof setTimeout> | undefined
-let recoveryTimer: ReturnType<typeof setTimeout> | undefined
-let recoveryPolling = false
-async function pollProjectRecovery() {
-  if (!recoveryPolling) return
-  await apps.refreshRecovering()
-  if (recoveryPolling) recoveryTimer = setTimeout(pollProjectRecovery, 1000)
-}
+watch(() => apps.apps.some(app => projectRecovery(app)?.pending), (pending, _, cleanup) => {
+  if (!pending) return
+  let active = true
+  async function poll() {
+    await apps.refreshRecovering()
+    if (active) timer = setTimeout(poll, 1000)
+  }
+  let timer = setTimeout(poll, 1000)
+  cleanup(() => { active = false; clearTimeout(timer) })
+}, { immediate: true })
+watch(() => appUpdate.phase, (phase, previous) => {
+  // Native reconciliation can archive finished or cancelled recovery without
+  // a process event. Refresh the final view even if it released the last lock.
+  if (['restoring', 'installing', 'finished'].includes(previous) && phase !== 'restoring') {
+    void apps.load(true)
+  }
+})
+
 async function loadProjects() {
   await apps.load()
   if (apps.error) return
   void loadQuickLinks(apps.apps, isTauriShell ? recoverLegacyLinks : undefined).then(complete => {
-    if (!complete) showToast(tr('部分外链数据无法读取，已保留原记录。'))
-  }).catch(() => showToast(tr('外链加载失败，请检查后台连接后重试。')))
+    if (!complete) showToast(tr('部分链接数据无法读取，已保留原记录。'))
+  }).catch(() => showToast(tr('链接加载失败，请检查后台连接后重试。')))
 }
 let initialProjectsRequested = false
 watch(() => conn.sidecarReady, (ready) => {
@@ -411,52 +405,46 @@ watch(() => conn.sidecarReady, (ready) => {
   })
 }, { immediate: true })
 
-onMounted(async () => {
-  recoveryPolling = true
-  void pollProjectRecovery()
-  if (isTauriShell && import.meta.env.PROD) {
+function onKeydown(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement)?.tagName
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && (e.key === '?' || (e.key === '/' && e.shiftKey))) {
+    showHelp.value = !showHelp.value
+  }
+  if (e.key === 'Escape') {
+    showHelp.value = false
+    dragOver.value = false
+  }
+}
+
+const nativeListeners: Promise<(() => void) | null>[] = []
+let detachWS: (() => void) | undefined
+onMounted(() => {
+  detachWS = apps.bindWS()
+  conn.startPolling()
+  window.addEventListener('keydown', onKeydown)
+  if (!isTauriShell) return
+  if (import.meta.env.PROD) {
     startupUpdateTimer = setTimeout(() => { void prepareStartupUpdate() }, 8000)
   }
-  conn.startPolling()
-  apps.bindWS()
-  // 监听 Tauri 壳事件：点 X 关闭、托盘右键退出
-  void onTauriEvent('close-requested', onCloseRequested)
-  void onTauriEvent('tray-quit-requested', onTrayQuitRequested)
-  unlistenFileDragDrop = await onFileDragDrop((event) => {
-    if (event.type === 'enter' || event.type === 'over') {
-      dragOver.value = true
-    } else if (event.type === 'leave') {
-      dragOver.value = false
-    } else if (event.type === 'drop') {
-      dragOver.value = false
-      onDrop(event.paths)
-    }
-  })
-  // 托盘退出兜底：Rust 直接向 WebView 注入普通 DOM 事件，避免 Tauri 事件监听未注册时无响应。
-  window.addEventListener('launcher-tray-quit-requested', () => {
-    void onTrayQuitRequested()
-  })
-  // 快捷键：? 显示帮助，Esc 关闭
-  window.addEventListener('keydown', (e: KeyboardEvent) => {
-    // 在输入框/确认卡里不触发，避免误触
-    const tag = (e.target as HTMLElement)?.tagName
-    const inField = tag === 'INPUT' || tag === 'TEXTAREA'
-    if ((e.key === '?' || (e.key === '/' && e.shiftKey)) && !inField) {
-      showHelp.value = !showHelp.value
-    }
-    if (e.key === 'Escape') {
-      showHelp.value = false
-      dragOver.value = false
-    }
-  })
+  window.addEventListener('launcher-tray-quit-requested', onTrayQuitRequested)
+  nativeListeners.push(
+    onTauriEvent('close-requested', onCloseRequested),
+    onTauriEvent('tray-quit-requested', onTrayQuitRequested),
+    onFileDragDrop(event => {
+      dragOver.value = event.type === 'enter' || event.type === 'over'
+      if (event.type === 'drop') onDrop(event.paths)
+    }),
+  )
 })
 
 onUnmounted(() => {
-  recoveryPolling = false
-  clearTimeout(recoveryTimer)
+  detachWS?.()
+  conn.stopPolling()
+  for (const timer of toastTimers.values()) clearTimeout(timer)
   clearTimeout(startupUpdateTimer)
-  unlistenFileDragDrop?.()
-  unlistenFileDragDrop = null
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('launcher-tray-quit-requested', onTrayQuitRequested)
+  for (const listener of nativeListeners) void listener.then(unlisten => unlisten?.())
 })
 </script>
 
@@ -513,10 +501,10 @@ onUnmounted(() => {
           @open-url="(id, url) => apps.openURL(id, url).catch(e => showToast(e?.message || tr('打开网页失败'), 5000, 'error'))"
           @open-dir="apps.openDir($event)"
           @release="releaseAppId = $event"
-          @delete="apps.remove($event)"
+          @delete="(id) => cardAction(apps.remove(id))"
           @rename="(id, name) => apps.rename(id, name)"
-          @set-role="(appId, serviceId, role) => apps.setServiceRole(appId, serviceId, role)"
-          @reidentify="(appId, serviceId) => apps.reidentifyService(appId, serviceId)"
+          @set-role="(appId, serviceId, role) => cardAction(apps.setServiceRole(appId, serviceId, role))"
+          @reidentify="(appId, serviceId) => cardAction(apps.reidentifyService(appId, serviceId))"
           @set-color="(id, color) => apps.setCardColor(id, color)"
           @reorder="handleReorder"
           @import="openImport"
@@ -535,7 +523,7 @@ onUnmounted(() => {
       @cancel="cancelPending"
     />
     <LogDrawer v-if="logAppId" :app-id="logAppId" @close="logAppId = null" />
-    <ReleaseModal v-if="releaseApp" :app="releaseApp" @close="releaseAppId = null" />
+    <ReleaseModal v-if="releaseApp" :app="releaseApp" @close="closeRelease" />
     <SettingsModal v-if="showSettings" @close="showSettings = false" />
     <AppUpdateDialog v-if="isTauriShell && appUpdate.dialogOpen" />
     <HelpModal v-if="showHelp" @close="showHelp = false" />

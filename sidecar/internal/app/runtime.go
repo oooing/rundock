@@ -3,6 +3,7 @@
 package app
 
 import (
+	"log"
 	"sync"
 	"time"
 
@@ -29,12 +30,15 @@ type Runtime struct {
 	Status        string
 	StartedAt     time.Time
 	TemporaryPort *store.TemporaryPort // Immutable metadata for this run only.
+	OpenURL       string               // The open-page directive at launch, before any script edits.
 
-	// ProcessHandle 由 proc 模块在启动时注入，用于停止与回收。
-	// 用 any 避免循环依赖（proc 反向依赖 app 的状态）。
-	ProcessHandle any
+	// An interface keeps the registry independent of native process handles.
+	ProcessHandle interface {
+		Members() (map[int]uint64, bool, error)
+	}
 
-	mu sync.Mutex
+	mu            sync.Mutex
+	statusPending bool // A live status changed while the database was unavailable.
 }
 
 func (r *Runtime) SetStatus(s string) {
@@ -74,10 +78,19 @@ func (rg *Registry) Get(appID string) (*Runtime, bool) {
 	return r, ok
 }
 
-// Remove 移除（进程完全退出/回收后调用）。
+// Remove clears an explicit registry entry outside an active run.
 func (rg *Registry) Remove(appID string) {
 	rg.mu.Lock()
 	delete(rg.runtimes, appID)
+	rg.mu.Unlock()
+}
+
+// RemoveCurrent 仅移除本轮运行，旧进程的清理不能覆盖重启后的新实例。
+func (rg *Registry) RemoveCurrent(rt *Runtime) {
+	rg.mu.Lock()
+	if rg.runtimes[rt.AppID] == rt {
+		delete(rg.runtimes, rt.AppID)
+	}
 	rg.mu.Unlock()
 }
 
@@ -108,30 +121,61 @@ type Manager struct {
 	Registry *Registry
 	// OnStatus 变更状态时的回调（由 api 层注入，用于 WS 推送）。可为 nil。
 	OnStatus func(appID, runID, old, new string)
+	OnExit   func(appID string)
 }
 
 func NewManager(s *store.Store) *Manager {
 	return &Manager{Store: s, Registry: NewRegistry()}
 }
 
-// Transition 改变运行态：更新 runtime + store(app.last_status + app_runs.status)，并触发回调。
-func (m *Manager) Transition(rt *Runtime, newStatus string, exitCode *int) {
-	old := rt.GetStatus()
-	if old == newStatus {
+// Transition serializes state, persistence and terminal checks for one run.
+// Only the stop owner may finish or undo a stop already in progress.
+func (m *Manager) Transition(rt *Runtime, status string, exitCode *int) bool {
+	return m.transition(rt, status, exitCode, false)
+}
+
+func (m *Manager) FinishStop(rt *Runtime, status string, exitCode *int) bool {
+	return m.transition(rt, status, exitCode, true)
+}
+
+// Retry only this run's current value. Never queue old transitions or emit a
+// second status event. Stop and exit retain ownership of their final write.
+func (m *Manager) RetryPendingStatus(rt *Runtime) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if !rt.statusPending {
 		return
 	}
-	rt.SetStatus(newStatus)
-
-	// 落库：app_runs 状态
-	_ = m.Store.UpdateRunStatus(rt.RunID, newStatus, exitCode)
-
-	// 缓存到 app.last_status（终态才写）
-	switch newStatus {
-	case StatusRunning, StatusDegraded, StatusStopped, StatusFailed:
-		_ = m.Store.TouchAppRuntime(rt.AppID, "", "", newStatus)
+	if current, ok := m.Registry.Get(rt.AppID); ok && current != rt {
+		return
 	}
+	rt.statusPending = m.Store.RecordRunStatus(rt.AppID, rt.RunID, rt.Status, nil) != nil
+}
 
+func (m *Manager) transition(rt *Runtime, status string, exitCode *int, finishingStop bool) bool {
+	rt.mu.Lock()
+	old := rt.Status
+	if old == status || old == StatusStopped || old == StatusFailed || (old == StatusStopping) != finishingStop {
+		rt.mu.Unlock()
+		return false
+	}
+	if current, ok := m.Registry.Get(rt.AppID); ok && current != rt {
+		rt.mu.Unlock()
+		return false
+	}
+	err := m.Store.RecordRunStatus(rt.AppID, rt.RunID, status, exitCode)
+	rt.statusPending = err != nil && (status == StatusStarting || status == StatusRunning || status == StatusDegraded)
+	if err != nil {
+		// An I/O error must not leave an exited process under active control.
+		log.Printf("[runtime] persist run %s status %s: %v", rt.RunID, status, err)
+	}
+	if (status == StatusStopped || status == StatusFailed) && m.OnExit != nil {
+		m.OnExit(rt.AppID)
+	}
+	rt.Status = status
+	rt.mu.Unlock()
 	if m.OnStatus != nil {
-		m.OnStatus(rt.AppID, rt.RunID, old, newStatus)
+		m.OnStatus(rt.AppID, rt.RunID, old, status)
 	}
+	return true
 }

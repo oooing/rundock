@@ -14,6 +14,9 @@ import ReleaseFormSection from './ReleaseFormSection.vue'
 import ReleaseSafetySettings from './ReleaseSafetySettings.vue'
 import CopyErrorButton from './CopyErrorButton.vue'
 import ReleaseSyncChoice from './ReleaseSyncChoice.vue'
+import ReleaseResolution from './ReleaseResolution.vue'
+import ReleaseMergeReview from './ReleaseMergeReview.vue'
+import BranchSyncDialog from './BranchSyncDialog.vue'
 import ReleasePreferenceStatus from './ReleasePreferenceStatus.vue'
 import ReleaseDeliveryStatus from './ReleaseDeliveryStatus.vue'
 import ReleaseVersionChange from './ReleaseVersionChange.vue'
@@ -27,65 +30,86 @@ import ReleaseTargetProgress from './ReleaseTargetProgress.vue'
 const props = defineProps<{ app: AppView }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 const {
-  phaseOptions, loading, savingProfile, publishing, autoSubmitting,
-  unstaging, unstageNotice, error, errorCode, versionPlanNotice,
-  preflight, history, selected, releaseIntent, manualDecisions,
-  sensitiveExceptions, candidate, checkingCandidate, ignoringFile, pendingIgnoreCount, ignoreSafetyFile, ignoreSafetyFiles, updateManagedIgnores, checksEnabled, candidateSignature,
-  reviewSignature, findingDecisions, resolvingReview, safetySettingsDirty, candidatePoll,
-  candidateEpoch, candidateAbort, safetyFiles, candidateRequest, currentCandidateSignature,
-  submissionPlanSignature, candidateStale, reviewStale, pendingFindings, candidateReady,
-  candidateNeedsAttention, showReleaseIssues, chooseSafetyFile, adoptRecommended, recordSensitiveException,
-  continueResolvedReview, changeReleaseIntent, refreshSafety, inspectCandidate, cancelCandidate,
-  saveSafetyConfig, versionInputs, commitMessage, commitMessageDirty, releaseNotes,
-  releaseNotesDirty, releaseNotesStale, releaseNotesLoading, releaseNotesError, releaseNotesBaseTag,
-  releaseNotesSourceFingerprint, releaseNotesGeneratedFor, remoteName, versionStrategy, preReleaseCommand,
-  createTag, pushRemote, buildMode, versionMode, profileReady,
-  preferenceStatus, preferenceError, preferenceRevision, editedReleaseOptions, releaseConfig,
-  configDraft, configBeforeEdit, targetChoices, configEndpointAvailable, configNotice,
+  phaseOptions, loading, savingProfile, publishing, autoSubmitting, unstaging, unstageNotice,
+  error, errorCode, mergeReview, versionPlanNotice, preflight, history, scopedSelection: selected, releaseIntent,
+  smartSync, candidateStale, selectedPaths, previewBlockedReason,
+  manualDecisions, sensitiveExceptions, candidate, checkingCandidate, ignoringFile,
+  pendingIgnoreCount, ignoreSafetyFile, ignoreSafetyFiles, updateManagedIgnores, checksEnabled,
+  candidateSignature, reviewSignature, findingDecisions, resolvingReview, safetySettingsDirty,
+  safetyFiles, reviewStale, candidateReady, candidateNeedsAttention, showReleaseIssues,
+  chooseSafetyFile, adoptRecommended, recordSensitiveException, changeReleaseIntent,
+  refreshSafety, inspectCandidate, cancelCandidate, saveSafetyConfig, commitMessage,
+  releaseNotes, releaseNotesDirty, releaseNotesStale, releaseNotesLoading, releaseNotesError,
+  releaseNotesGeneratedFor, remoteName, versionStrategy, preReleaseCommand, createTag,
+  pushRemote, buildMode, versionMode, profileReady, preferenceStatus, preferenceError,
+  releaseConfig, configDraft, targetChoices, configEndpointAvailable, configNotice,
   configEditorOpen, configFileOpen, configScanning, configSaving, configValidationError,
-  preflightStale, gitOnly, releaseTab, tabScroll, configFileDirty,
-  confirmAction, bodyRef, platformSectionRef, activeRun, logs,
-  runTargets, runArtifacts, runAutomation, runDeliveries, cloudBuild,
-  retrying, openingAutomation, automationOpenError, retryMetadataLoaded, retryConfirmationRequired,
-  retryConfirmationTargets, pollTimer, preferenceTimer, releaseNotesTimer, releaseNotesRequest,
-  preferenceSave, disposed, isActive, selectedPaths, orderedChanges,
-  newFiles, allFilesSelected, configuredTargets, chosenTargets, selectedTargets,
-  invalidChosenTargetIds, targetSelectionMissing, selectedVersionGroupIds, selectedVersionGroups, selectedVersionFiles,
-  visibleCurrentVersions, isTagPushTarget, plannedVersions, versionForGroup,
-  platformVersions, displayCurrentVersion, versionPattern, versionValid, primaryTargetVersion,
-  plannedTagNames, configNeedsSaving, selectedNeedsRemotePush, configuredAutomation, selectedHasTagPushTarget,
-  automationTargetRequiresTag, willTriggerAutomation, automationBranchMismatch, willBuildWindowsInAutomation, willBuildTargetsInAutomation,
-  releaseNotesOptionsSignature, targetSelectionValid, newContentState, releaseContentHint, blockingIssues,
-  localChecksPassed, remoteMissing, canSubmit, submitBlockedReason, canPublish, canRetryRun,
-  retryable, customRetryConfirmation, retryUpload, uploadPaused, runFailureSummary,
-  runFailureDetails, retryButtonLabel, retryGuidance, retryTargetNames, hasOnlineAction,
-  hasExternalAction, remoteDestination, automationPageUrl, openAutomationPage, automationHandedOff,
-  activeRunStatusLabel, activeStageLabel, cloudExecutionNotice, cloudBuildSettled, completionTitle,
-  completionDescription, confirmDialogTitle, confirmDialogMessage, confirmDialogButton, configConfidence,
-  standardPlatforms, platformIdForTarget, versionGroupDisplayName, productPlatforms, visibleProductPlatforms,
-  phaseAllowed, selectedDelivery, syncPolicy, syncRepository, syncNotice, syncDeliveryMissing, changeSyncPolicy, changeBuildMode, configuredActions,
-  localVersionMode, localBuildOnly, changeLocalVersionMode, buildPlan, changeBuildPlan,
-  platformRunnableTargets, platformSelected, platformHasSelection, platformPartiallySelected, platformPartiallyAvailable,
-  platformSelectionCount, platformUnavailableReason, platformActionLabels, platformCardDetail, togglePlatform,
-  selectSingleBuildPlatform, toggleGitOnly, stageLabel, targetStageLabel, summaryLines,
-  messageOf, githubRepositoryUrl, githubActionsUrl, nextPatchVersion, suggestReleaseVersion,
-  cloneConfig, normalizeConfig, currentOS, osLabel, targetUnavailableReason,
-  targetPhaseHint, targetAvailable, defaultTargetChoice, applyReleaseConfig, resetSelection,
-  fileStatusLabel, isAddedFile, selectAllFiles, normalizePreflight, preferenceKey,
-  readLocalPreferences, rememberPreferences, saveRememberedPreferences, closeModal, setDefaultCommitMessage,
-  onCommitMessageInput, syncVersionInputs, scheduleReleaseNotesDraft, generateReleaseNotesDraft, onReleaseNotesInput,
-  applyPreflight, unstageFiles, load, profileBody, saveAndRecheck,
-  onVersionInput, onCreateTagChange, onVersionModeChange, setTargetSelected, setTargetPhase,
-  versionGroupName, scanReleaseConfig, openConfigEditor, cancelConfigEdit, validateConfig,
-  saveReleaseConfig, switchReleaseTab, chooseReleaseTarget, onReleaseTabKeydown, onConfigFileSaved,
-  newId, addVersionGroup, removeVersionGroup, addVersionFile, addTarget,
-  setRunnerOS, setArtifacts, submitRelease, publish, prepareLocalCommit,
-  releaseErrorMessage, showRun, leaveRunView, historyStatus, schedulePoll, poll,
-  retry, confirmSensitiveAction, startNew, preparation, preparationHistory, restorePreparation, submissionUncertain, runConnectionError,
+  preflightStale, gitOnly, releaseTab, configFileDirty, confirmAction, bodyRef,
+  platformSectionRef, activeRun, logs, runTargets, runArtifacts, runDeliveries, cloudBuild,
+  retrying, openingAutomation, automationOpenError, retryMetadataLoaded, isActive,
+  configuredTargets, invalidChosenTargetIds, targetSelectionMissing, selectedVersionFiles,
+  visibleCurrentVersions, plannedVersions, platformVersions, displayCurrentVersion,
+  versionValid, plannedTagNames, configNeedsSaving, selectedNeedsRemotePush,
+  configuredAutomation, automationTargetRequiresTag, automationBranchMismatch,
+  releaseContentHint, blockingIssues, remoteMissing, canSubmit, submitBlockedReason, retryable,
+  customRetryConfirmation, retryUpload, uploadPaused, runFailureDetails, retryButtonLabel,
+  retryGuidance, remoteDestination, automationPageUrl, openAutomationPage, automationHandedOff,
+  cloudExecutionNotice, cloudBuildSettled, completionDescription, confirmDialogTitle,
+  confirmDialogMessage, confirmDialogButton, visibleProductPlatforms, phaseAllowed, syncPolicy,
+  syncRepository, syncNotice, syncDeliveryMissing, changeSyncPolicy, localBuildOnly, buildPlan,
+  changeBuildPlan, platformSelected, platformPartiallySelected, platformUnavailableReason,
+  platformCardDetail, togglePlatform, osLabel, targetUnavailableReason, targetPhaseHint,
+  targetAvailable, rememberPreferences, saveRememberedPreferences, closeModal,
+  onCommitMessageInput, generateReleaseNotesDraft, onReleaseNotesInput, unstageFiles, load,
+  saveAndRecheck, onVersionInput, onVersionModeChange, setTargetSelected, setTargetPhase,
+  versionGroupName, scanReleaseConfig, openConfigEditor, cancelConfigEdit, saveReleaseConfig,
+  switchReleaseTab, chooseReleaseTarget, onReleaseTabKeydown, onConfigFileSaved,
+  addVersionGroup, removeVersionGroup, addVersionFile, addTarget, setRunnerOS, setArtifacts,
+  submitRelease, showRun, leaveRunView, historyStatus, poll, retry, confirmSensitiveAction,
+  startNew, preparation, preparationHistory, restorePreparation, submissionUncertain,
+  runConnectionError,
 } = useReleaseModel(props, emit)
 const advancedSettings = ref<HTMLDetailsElement | null>(null)
 const executionLogs = ref<HTMLDetailsElement | null>(null)
 const sourceChanged = computed(() => activeRun.value?.errorCode === 'build_changed_tree')
+type SyncTarget = { branch: string; remote: string; runId?: string; undo?: string }
+const syncTarget = ref<SyncTarget | null>(null)
+const undoTarget = ref<SyncTarget | null>(null)
+const syncNoticeText = ref('')
+const needsSync = computed(() => activeRun.value?.status === 'failed' && activeRun.value.errorCode === 'branch_behind')
+const syncBlocked = computed(() => checkingCandidate.value || publishing.value || autoSubmitting.value || savingProfile.value
+  || configFileDirty.value || configEditorOpen.value || unstaging.value || ignoringFile.value || !!pendingIgnoreCount.value)
+function checkBranch() {
+  const run = activeRun.value
+  const branch = run?.branch || preflight.value?.branch
+  const remote = run?.remoteName || remoteName.value
+  if (!branch || !remote || syncBlocked.value) return
+  syncTarget.value = { branch, remote, runId: run?.id }
+}
+async function refreshAfterSync(backup?: string) {
+  const previous = syncTarget.value
+  if (backup && previous) undoTarget.value = { branch: previous.branch, remote: previous.remote, undo: backup }
+  if (previous?.undo) undoTarget.value = null
+  syncTarget.value = null
+  historyOpen.value = false
+  preparation.value = null
+  leaveRunView()
+  candidate.value = null
+  candidateSignature.value = ''
+  reviewSignature.value = ''
+  findingDecisions.value = {}
+  sensitiveExceptions.value = []
+  if (!releaseNotesDirty.value) {
+    releaseNotes.value = ''
+    releaseNotesGeneratedFor.value = ''
+    releaseNotesStale.value = false
+  }
+  await load()
+  syncNoticeText.value = previous?.undo ? tr('已撤销同步，已恢复到同步前的状态。') : backup
+    ? tr('同步完成，尚未发布。请核对文件和版本。同步前快照已保存在本地。')
+    : tr('远端没有待同步的提交。请核对文件和版本。')
+  bodyRef.value?.scrollTo({ top: 0 })
+}
 async function showFailureLogs() {
   if (executionLogs.value) executionLogs.value.open = true
   await nextTick()
@@ -111,13 +135,63 @@ const hasLocalSavedOutputs = computed(() => !!activeRun.value
   && runTargets.value.some(target => (target.build || target.package) && !target.publish))
 watch(() => activeRun.value?.id, () => { sealedArtifactsPresent.value = false }, { flush: 'sync' })
 const panelTab = computed(() => activeRun.value ? 'publish' : releaseTab.value)
+const syncError = computed(() => errorCode.value.startsWith('release_sync_') || errorCode.value === 'release_scope_changed')
+const preview = computed(() => smartSync.value && !candidateStale.value && !checkingCandidate.value
+  && !reviewStale.value && !error.value ? candidate.value?.sync : undefined)
+const resolution = computed(() => smartSync.value && !candidateStale.value && !reviewStale.value && !error.value
+  ? candidate.value?.sync?.resolution : undefined)
+const enableMergeChecks = computed(() => errorCode.value === 'release_sync_checks_required' && !checksEnabled.value)
+const pendingMerge = computed(() => error.value && errorCode.value === 'release_sync_merge_review' ? mergeReview.value : null)
+const usingModel = ref(false)
+const previewProgress = computed(() => {
+  if (usingModel.value && !resolution.value) return tr('正在核对文件并准备本机 AI，可随时取消。')
+  if (!resolution.value) return tr('正在核对远端和所选改动，仅预览，不提交或上传。')
+  const checks = candidate.value?.checkResults.filter(check => check.id.startsWith('rundock:merge-') || check.id.startsWith('target:')) ?? []
+  const active = checks.find(check => check.status === 'running') ?? checks.find(check => check.status === 'pending')
+  return active ? tr('正在验证合并结果 · {0}，尚未发布。', [active.name]) : tr('正在复核候选文件，尚未发布。')
+})
+async function retryWithChecks() {
+  if (!enableMergeChecks.value || checkingCandidate.value || publishing.value || autoSubmitting.value) return
+  checksEnabled.value = true
+  await nextTick()
+  await previewRelease()
+}
+const versionSources = computed(() => smartSync.value ? plannedVersions.value.flatMap(version => {
+  const local = version.fileVersions || []
+  const reference = preview.value?.versions.find(item => item.versionGroupId === version.versionGroupId)
+  const remote = reference?.remoteVersion?.replace(/^v/, '')
+  const committed = reference?.committedVersion?.replace(/^v/, '')
+  const tag = version.latestTagVersion
+  if (new Set([...local, committed, remote, tag].filter(Boolean)).size < 2) return []
+  const sources = [version.versionGroupName]
+  if (local.length) sources.push(tr('本地文件 {0}', [local.map(displayCurrentVersion).join(' / ')]))
+  if (committed && !local.includes(committed)) sources.push(tr('本地提交 {0}', [displayCurrentVersion(committed)]))
+  if (remote) sources.push(tr('远端文件 {0}', [displayCurrentVersion(remote)]))
+  if (tag) sources.push(tr('最新标签 {0}', [displayCurrentVersion(tag)]))
+  return [sources.join(' · ')]
+}) : [])
+async function previewRelease(approved = false) {
+  if (checkingCandidate.value || publishing.value || autoSubmitting.value) return
+  const review = approved === true ? pendingMerge.value : null
+  usingModel.value = !!review?.aiBlocks
+  try {
+    await inspectCandidate(false, review?.fingerprint)
+  } finally {
+    usingModel.value = false
+  }
+  await nextTick()
+  if (error.value) bodyRef.value?.scrollTo({ top: 0 })
+  else if (resolution.value) bodyRef.value?.querySelector('.release-resolution')?.scrollIntoView({ block: 'center' })
+  else if (candidateNeedsAttention.value) await showReleaseIssues()
+  else bodyRef.value?.querySelector('.release-preview')?.scrollIntoView({ block: 'center' })
+}
 const submissionFeedback = computed(() => releaseSubmissionFeedback({
   busy: autoSubmitting.value || checkingCandidate.value || publishing.value,
-  error: error.value, notice: versionPlanNotice.value,
+  error: syncError.value ? error.value.split('\n')[0] : error.value, notice: versionPlanNotice.value,
   needsAttention: candidateNeedsAttention.value, stale: !!candidate.value && reviewStale.value,
   ready: candidateReady.value && canSubmit.value, status: candidate.value?.status,
   formal: createTag.value && syncPolicy.value !== 'local',
-  blockedReason: submitBlockedReason.value,
+  blockedReason: submitBlockedReason.value === releaseContentHint.value ? '' : submitBlockedReason.value,
 }))
 const connectionFailedBeforeBuild = computed(() => activeRun.value?.status === 'failed' && !activeRun.value.commitSha
   && ['delivery_connecting', 'delivery_preflight'].includes(activeRun.value.stage))
@@ -126,6 +200,7 @@ const savedOutputsReady = computed(() => !!activeRun.value && retryMetadataLoade
 const syncNeedsSetup = computed(() => syncDeliveryMissing.value || (syncPolicy.value === 'auto' && !!preflight.value && !syncRepository.value))
 const publishActionLabel = computed(() => {
   if (syncPolicy.value === 'local') return tr('升级版本并本地打包')
+  if (candidateReady.value && syncDeliveryMissing.value) return tr('等待配置交付')
   if (candidateReady.value && !autoSubmitting.value) return tr('确认发布')
   if (buildMode.value === 'local') return plannedVersions.value.length > 1
     ? tr('构建并发布 {0} 个版本', [plannedVersions.value.length]) : tr('构建并发布 {0}', [plannedTagNames.value[0] || ''])
@@ -135,7 +210,7 @@ const publishActionLabel = computed(() => {
 const closeLocked = computed(() => publishing.value || autoSubmitting.value || checkingCandidate.value || retrying.value
   || !!activeRun.value && ['queued', 'running'].includes(activeRun.value.status))
 function closePanel() {
-  if (closeLocked.value) return
+  if (closeLocked.value || syncTarget.value) return
   if (localBuildVisible.value && !preflight.value) emit('close')
   else void closeModal()
 }
@@ -206,13 +281,22 @@ async function returnToRelease() {
       </ReleaseProgressOverview>
 
       <div ref="bodyRef" class="m-body" :inert="publishing || autoSubmitting">
+        <div v-if="syncNoticeText && !activeRun && !historyOpen && releaseTab === 'publish'" class="alert" role="status">
+          {{ syncNoticeText }}
+          <button v-if="undoTarget" type="button" :disabled="syncBlocked" @click="syncTarget = undoTarget">{{ tr('撤销本次同步') }}</button>
+        </div>
         <div v-if="isActive && !activeRun" class="alert warn">{{ tr("项目正在运行；发布不会自动停止或重启。") }}</div>
         <div v-if="loading && !activeRun" class="release-loading" role="status" aria-live="polite" aria-busy="true">
           <progress class="release-loading-spinner" :aria-label="tr('读取项目信息…')"></progress>
           <strong>{{ tr('读取项目信息…') }}</strong>
           <span>{{ tr('读取设置、版本和文件，尚未开始发布检查。') }}</span>
         </div>
-        <div v-if="error && !localBuildVisible && !activeRun" class="alert error" role="alert">{{ error }}</div>
+        <ReleaseMergeReview v-if="pendingMerge && !localBuildVisible && !activeRun" :review="pendingMerge"
+          :busy="checkingCandidate || publishing || autoSubmitting || !!previewBlockedReason" @approve="previewRelease(true)" />
+        <div v-else-if="error && !localBuildVisible && !activeRun" class="alert error" role="alert"><span>{{ error }}</span>
+          <button v-if="enableMergeChecks" type="button" :disabled="checkingCandidate || publishing || autoSubmitting" @click="retryWithChecks">{{ tr('开启检查并重新预览') }}</button>
+          <CopyErrorButton v-else-if="syncError" :text="[app.name, preflight?.branch, ...plannedTagNames, errorCode, error].join('\n')" />
+        </div>
         <div v-if="!loading && !profileReady && !activeRun" class="release-load-error"><button type="button" @click="load">{{ tr('重新加载') }}</button></div>
         <div v-if="preferenceStatus === 'error'" class="alert error" role="alert">{{ tr('设置保存失败，请重试。') }} {{ preferenceError }} <button type="button" @click="saveRememberedPreferences">{{ tr('重试保存') }}</button></div>
         <div v-if="versionPlanNotice && releaseIntent === 'formal' && !localBuildVisible" class="alert warn" role="status">{{ versionPlanNotice }}</div>
@@ -250,7 +334,12 @@ async function returnToRelease() {
             <button type="button" class="ghost" @click="recoverPreparation(preparation || recoverablePreparations[0])">{{submissionUncertain ? tr('核对结果') : tr('恢复准备')}}</button>
           </div>
           <ReleaseFormSection section-id="method" :title="releaseIntent === 'formal' ? tr('操作与发布方式') : tr('操作与保存位置')">
-          <template #actions><ReleasePreferenceStatus :status="preferenceStatus" /></template>
+          <template #actions>
+            <ReleasePreferenceStatus :status="preferenceStatus" />
+            <button v-if="!localBuildVisible && preflight?.branch && preflight.remotes.includes(remoteName)" type="button"
+              :class="{ primary: errorCode === 'branch_behind' || blockingIssues.some(issue => issue.code === 'branch_behind') }"
+              :disabled="syncBlocked" aria-haspopup="dialog" @click="checkBranch">{{ tr('检查远端') }}</button>
+          </template>
           <fieldset class="publish-purpose" :disabled="checkingCandidate || publishing || autoSubmitting">
             <legend>{{ tr('本次目的') }}</legend>
             <div class="intent-choice purpose-options">
@@ -285,7 +374,7 @@ async function returnToRelease() {
             <div class="platform-grid">
               <article v-for="platform in visibleProductPlatforms" :key="platform.id" class="platform-card version-platform-card" :aria-label="releaseTargetLabel(platform.name)"
                 :class="{ selected: !gitOnly && platformSelected(platform), partial: !gitOnly && platformPartiallySelected(platform), unavailable: !!platformUnavailableReason(platform) }">
-                <button type="button" class="platform-select" :aria-pressed="!gitOnly && platformSelected(platform)" :disabled="!!platformUnavailableReason(platform)" @click="togglePlatform(platform, !platformSelected(platform))">
+                <button type="button" class="platform-select" :aria-pressed="!gitOnly && platformSelected(platform)" :disabled="checkingCandidate || autoSubmitting || publishing || !!platformUnavailableReason(platform)" @click="togglePlatform(platform, !platformSelected(platform))">
                   <span class="platform-icon">{{ platform.icon }}</span>
                   <span class="platform-copy">
                     <span class="platform-title"><strong :title="releaseTargetLabel(platform.name)">{{ releaseTargetLabel(platform.name) }}</strong></span>
@@ -304,17 +393,26 @@ async function returnToRelease() {
 
           <section v-if="preflight" class="block release-versions" :aria-label="tr('发布版本')">
             <div class="tag-switch-row"><h4>{{ tr('发布版本') }}</h4>
-              <div v-if="createTag && !targetSelectionMissing" class="choice-picker version-mode-picker" role="radiogroup" :aria-label="tr('版本规则')">
+              <div v-if="createTag && !targetSelectionMissing" class="choice-picker version-mode-picker" role="radiogroup" :inert="checkingCandidate || autoSubmitting || publishing" :aria-label="tr('版本规则')">
                 <label class="choice-option" :class="{ selected: versionMode === 'auto' }"><input v-model="versionMode" type="radio" name="release-version-mode" value="auto" @change="onVersionModeChange" /><span><strong>{{ tr('自动递增') }}</strong></span></label>
                 <label class="choice-option" :class="{ selected: versionMode === 'manual' }"><input v-model="versionMode" type="radio" name="release-version-mode" value="manual" @change="onVersionModeChange" /><span><strong>{{ tr('手动设置') }}</strong></span></label>
               </div>
             </div>
             <p v-if="targetSelectionMissing" class="section-help">{{ tr('先选择平台，再确认对应的版本。') }}</p>
             <template v-else-if="createTag">
-              <div class="release-version-list">
+              <div class="release-version-list" :inert="checkingCandidate || autoSubmitting || publishing">
                 <ReleaseVersionChange v-for="version in plannedVersions" :key="version.versionGroupId" compact :current="version.currentVersion" :target="version.targetVersion" :label="version.versionGroupName" :upgrading="true" :editable="versionMode === 'manual'" @change="onVersionInput(version.versionGroupId, $event)" />
               </div>
+              <p v-for="source in versionSources" :key="source" class="section-help">{{ source }}</p>
               <div v-if="!versionValid" class="field-error">{{ tr('版本必须是 X.Y.Z，例如 1.4.0。') }}</div>
+              <ReleaseResolution v-if="resolution && candidate" :candidate="candidate" :busy="checkingCandidate" :delivery-missing="syncDeliveryMissing" :project="app.name" :branch="preflight.branch" :tags="plannedTagNames" :remaining="preflight.changes.length - selectedPaths.length" />
+              <section v-else-if="preview" class="release-preview" role="status">
+                <strong>{{ tr('发布预览') }}</strong>
+                <span v-if="preview.behind">{{ tr('已在副本中合并远端的 {0} 次提交，本地分支保持不变。', [preview.behind]) }}</span>
+                <span v-else>{{ tr('已核对远端分支和版本。') }}</span>
+                <span v-if="preview.ahead">{{ tr('将包含本地已提交的 {0} 次提交。', [preview.ahead]) }}</span>
+                <span>{{ tr('选入 {0} 项改动，{1} 项留在本机。尚未发布。', [selectedPaths.length, preflight.changes.length - selectedPaths.length]) }}</span>
+              </section>
             </template>
             <p v-else class="section-help">{{ tr('不创建版本 Tag') }}</p>
           </section>
@@ -474,16 +572,20 @@ async function returnToRelease() {
         <button v-if="activeRun.status === 'failed' && !historyOpen && !sourceChanged" type="button" class="ghost return-check" :disabled="retrying || !retryMetadataLoaded" @click="startNew">{{ connectionFailedBeforeBuild ? tr('返回发布') : tr('返回检查') }}</button>
         <div class="run-primary-actions">
           <button type="button" class="defer-release" :disabled="closeLocked" @click="closePanel">{{ tr(uploadPaused ? '稍后处理' : '关闭') }}</button>
-          <button v-if="sourceChanged && !historyOpen" type="button" class="primary" :disabled="!retryMetadataLoaded" @click="startNew">{{ tr('返回检查') }}</button>
+          <button v-if="needsSync" type="button" class="primary" :disabled="syncBlocked || retrying" aria-haspopup="dialog" @click="checkBranch">{{ tr('检查并同步代码') }}</button>
+          <button v-else-if="sourceChanged && !historyOpen" type="button" class="primary" :disabled="!retryMetadataLoaded" @click="startNew">{{ tr('返回检查') }}</button>
           <button v-else-if="retryable" type="button" class="primary retry-submit" :disabled="retrying || !retryMetadataLoaded || !!runConnectionError" :aria-busy="retrying" @click="retry()">{{ retryButtonLabel }}</button>
         </div>
       </footer>
       <footer v-if="!historyOpen && !localBuildVisible && !activeRun && !loading && profileReady && preflight && releaseTab === 'publish'" class="m-foot" :inert="publishing">
-        <p v-if="submissionFeedback" class="submission-feedback" :class="submissionFeedback.tone" :role="submissionFeedback.tone === 'error' ? 'alert' : 'status'">{{ tr(submissionFeedback.text) }}</p>
+        <p v-if="smartSync && checkingCandidate && (!autoSubmitting || resolution)" class="submission-feedback" role="status">{{ previewProgress }}</p>
+        <p v-else-if="submissionFeedback" class="submission-feedback" :class="submissionFeedback.tone" :role="submissionFeedback.tone === 'error' ? 'alert' : 'status'">{{ tr(submissionFeedback.text) }}</p>
         <button ref="historyButton" type="button" class="history-button footer-action" :disabled="publishing || autoSubmitting || checkingCandidate || ignoringFile || preferenceStatus === 'saving'" @click="openHistory">{{tr('发布历史')}} <span class="history-count">{{history.length}}</span></button>
-        <span v-if="releaseTab === 'publish' && releaseContentHint" id="release-content-hint" class="release-content-hint" role="status">{{ releaseContentHint }}</span>
-        <button v-if="checkingCandidate && checksEnabled" :disabled="publishing" @click="cancelCandidate">{{tr('取消检查')}}</button>
-        <button v-if="targetSelectionMissing" type="button" class="primary footer-action" @click="chooseReleaseTarget">{{ tr('选择构建端') }}</button>
+        <span v-if="releaseContentHint && !submissionFeedback && !checkingCandidate" id="release-content-hint" class="release-content-hint" role="status">{{ releaseContentHint }}</span>
+        <button v-if="checkingCandidate" :disabled="publishing" @click="cancelCandidate">{{tr('取消检查')}}</button>
+        <button v-else-if="smartSync && !targetSelectionMissing" type="button" :disabled="!!previewBlockedReason || publishing || autoSubmitting" :title="previewBlockedReason || tr('检查版本和所选改动。在副本中验证合并结果，不提交或上传。')" @click="previewRelease()">{{preview || pendingMerge ? tr('重新预览') : tr('预览发布')}}</button>
+        <button v-if="pendingMerge" type="button" class="primary footer-action" :disabled="!!previewBlockedReason || publishing || autoSubmitting" @click="bodyRef?.scrollTo({ top: 0 })">{{ tr('查看合并方案') }}</button>
+        <button v-else-if="targetSelectionMissing" type="button" class="primary footer-action" @click="chooseReleaseTarget">{{ tr('选择构建端') }}</button>
         <button v-else-if="candidateNeedsAttention && !checkingCandidate && !autoSubmitting" type="button" class="primary resolve-issues footer-action" :disabled="publishing" @click="reviewStale ? inspectCandidate() : showReleaseIssues()">{{reviewStale?tr('重新检查'):tr('处理问题')}}</button>
         <div v-else class="publish-control">
           <button class="primary publish-submit footer-action" :disabled="!canSubmit || autoSubmitting || checkingCandidate" :aria-busy="autoSubmitting || checkingCandidate" @click="submitRelease">{{pendingIgnoreCount?tr(ignoringFile?'正在忽略…':'忽略未完成'):checkingCandidate?(resolvingReview?tr('验证处理结果…'):checksEnabled?tr(releaseIntent==='formal'?'检查发布内容…':'检查保存内容…'):tr('准备中…')):publishing ? tr("正在准备本地操作…") : createTag ? publishActionLabel : gitOnly ? (pushRemote ? tr('提交并上传') : tr('提交到本机')) : tr("确认提交并执行") }}</button>
@@ -501,6 +603,7 @@ async function returnToRelease() {
     </div>
   </div>
 
+  <BranchSyncDialog v-if="syncTarget" :app-id="app.id" :app-name="app.name" :target="syncTarget" @close="syncTarget = null" @done="refreshAfterSync" />
 </template>
 
 <style scoped src="./release/release-modal.css"></style>

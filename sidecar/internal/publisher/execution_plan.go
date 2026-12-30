@@ -18,10 +18,12 @@ const executionPlanSchemaVersion = 1
 // starts. Retries consume this snapshot instead of a possibly edited project
 // manifest.
 type executionPlan struct {
+	Sync                  *ReleaseSync              `json:"sync,omitempty"`
 	SkipChecks            bool                      `json:"skipChecks,omitempty"`
 	SchemaVersion         int                       `json:"schemaVersion"`
 	BuildMode             string                    `json:"buildMode,omitempty"`
 	ConfigPath            string                    `json:"configPath"`
+	PushDestinationsHash  string                    `json:"pushDestinationsHash,omitempty"`
 	RemoteURL             string                    `json:"remoteUrl,omitempty"`
 	PushRemote            *bool                     `json:"pushRemote,omitempty"`
 	NamespacedTags        bool                      `json:"namespacedTags,omitempty"`
@@ -62,13 +64,7 @@ func (p *executionPlan) requiresTagPush() bool {
 	return false
 }
 
-type planVersionGroup struct {
-	ID             string                      `json:"id"`
-	Name           string                      `json:"name"`
-	TagPrefix      string                      `json:"tagPrefix,omitempty"`
-	CurrentVersion string                      `json:"currentVersion,omitempty"`
-	VersionFiles   []releaseconfig.VersionFile `json:"versionFiles"`
-}
+type planVersionGroup releaseconfig.VersionGroup
 
 type planTarget struct {
 	Delivery      *releaseconfig.Delivery      `json:"delivery,omitempty"`
@@ -95,45 +91,41 @@ type targetExecutionError struct {
 
 func (e *targetExecutionError) Error() string { return e.Message }
 
-func (s *Service) freezeExecutionPlan(ctx context.Context, appID, repoRoot string, selections []store.ReleaseTargetSelection) (*executionPlan, error) {
+func (s *Service) planFromConfig(ctx context.Context, cfg *releaseconfig.Config, repoRoot string, selections []store.ReleaseTargetSelection) (*executionPlan, error) {
 	plan := &executionPlan{SchemaVersion: executionPlanSchemaVersion, ConfigPath: releaseconfig.ManifestPath,
 		VersionGroups: []planVersionGroup{}, Targets: []planTarget{}}
-	cfg, err := s.releaseConfig.Get(ctx, appID)
-	if err != nil {
-		return nil, &Error{Code: "release_config_invalid", Message: "无法读取发布配置：" + err.Error()}
-	}
-	if !samePath(cfg.RepoRoot, repoRoot) {
+	if cfg == nil || !samePath(cfg.RepoRoot, repoRoot) {
 		return nil, &Error{Code: "release_config_mismatch", Message: "发布配置所属仓库与当前 Git 仓库不一致"}
 	}
 	if cfg.Automation != nil {
 		automation := *cfg.Automation
 		plan.Automation = &automation
 	}
-	frozenGroups := make(map[string]planVersionGroup, len(cfg.VersionGroups))
-	selectedGroups := map[string]bool{}
+	targets := make(map[string]releaseconfig.Target, len(cfg.Targets))
+	for _, target := range cfg.Targets {
+		targets[target.ID] = target
+	}
+	pendingGroups := make(map[string]bool)
 	for _, selection := range selections {
-		for _, target := range cfg.Targets {
-			if target.ID == selection.TargetID {
-				selectedGroups[target.VersionGroup] = true
-			}
+		if target, ok := targets[selection.TargetID]; ok {
+			pendingGroups[target.VersionGroup] = true
 		}
 	}
 	versionFilePaths := []string{}
 	for _, group := range cfg.VersionGroups {
+		if len(selections) > 0 && !pendingGroups[group.ID] {
+			continue
+		}
 		for _, file := range group.VersionFiles {
-			// Other targets' files are not part of this selected operation.
-			if len(selections) > 0 && !selectedGroups[group.ID] {
-				continue
-			}
 			if _, err := secureProjectPath(repoRoot, file.Path, false); err != nil {
 				return nil, &Error{Code: "version_file_invalid", Message: "版本文件无效：" + file.Path}
 			}
 			versionFilePaths = append(versionFilePaths, file.Path)
 		}
-		frozenGroups[group.ID] = planVersionGroup{
-			ID: group.ID, Name: group.Name, TagPrefix: group.TagPrefix, CurrentVersion: group.CurrentVersion,
-			VersionFiles: append([]releaseconfig.VersionFile{}, group.VersionFiles...),
-		}
+		frozen := planVersionGroup(group)
+		frozen.VersionFiles = append([]releaseconfig.VersionFile{}, group.VersionFiles...)
+		plan.VersionGroups = append(plan.VersionGroups, frozen)
+		delete(pendingGroups, group.ID)
 	}
 	if ignored := s.ignoredUntrackedPaths(ctx, repoRoot, versionFilePaths); len(ignored) > 0 {
 		return nil, &Error{
@@ -145,17 +137,10 @@ func (s *Service) freezeExecutionPlan(ctx context.Context, appID, repoRoot strin
 		// “仅提交代码”仍需冻结版本配置，避免配置在异步执行或重试前被修改。
 		// 单版本组沿用该组的版本文件；多个独立版本组则保留项目级
 		// vX.Y.Z 语义，不能在用户没有选择平台时任意提升其中一组。
-		for _, group := range cfg.VersionGroups {
-			plan.VersionGroups = append(plan.VersionGroups, frozenGroups[group.ID])
-		}
 		return plan, nil
 	}
 	plan.NamespacedTags = len(cfg.VersionGroups) > 1
-	targets := make(map[string]releaseconfig.Target, len(cfg.Targets))
-	for _, target := range cfg.Targets {
-		targets[target.ID] = target
-	}
-	usedGroups := map[string]bool{}
+
 	for _, selection := range selections {
 		target, ok := targets[selection.TargetID]
 		if !ok {
@@ -164,8 +149,7 @@ func (s *Service) freezeExecutionPlan(ctx context.Context, appID, repoRoot strin
 		if !target.Enabled {
 			return nil, &Error{Code: "target_disabled", Message: "发布目标当前不可用：" + target.Name}
 		}
-		_, ok = frozenGroups[target.VersionGroup]
-		if !ok {
+		if pendingGroups[target.VersionGroup] {
 			return nil, &Error{Code: "version_group_missing", Message: "发布目标引用的版本组不存在：" + target.VersionGroup}
 		}
 		if err := validateRunner(target.Runner); err != nil {
@@ -180,12 +164,6 @@ func (s *Service) freezeExecutionPlan(ctx context.Context, appID, repoRoot strin
 		plan.Targets = append(plan.Targets, planTarget{ID: target.ID, Name: target.Name, Kind: target.Kind,
 			VersionGroup: target.VersionGroup, WorkingDir: target.WorkingDir, Runner: target.Runner,
 			Delivery: cloneDelivery(target.Delivery), Timeouts: cloneTimeouts(target.Timeouts), ArtifactRules: append([]releaseconfig.ArtifactRule{}, target.ArtifactRules...), Verification: append([]releaseconfig.Verification{}, target.Verification...), Steps: target.Steps, Artifacts: append([]string{}, target.Artifacts...), Selection: selection})
-		usedGroups[target.VersionGroup] = true
-	}
-	for _, group := range cfg.VersionGroups {
-		if usedGroups[group.ID] {
-			plan.VersionGroups = append(plan.VersionGroups, frozenGroups[group.ID])
-		}
 	}
 	return plan, nil
 }
@@ -250,10 +228,6 @@ func (p *executionPlan) marshal() (json.RawMessage, error) {
 	return json.RawMessage(raw), err
 }
 
-func (p *executionPlan) validateVersionScope(createTag bool) error {
-	return nil
-}
-
 func parseExecutionPlan(raw json.RawMessage) (*executionPlan, error) {
 	plan := &executionPlan{SchemaVersion: executionPlanSchemaVersion, VersionGroups: []planVersionGroup{}, Targets: []planTarget{}}
 	trimmed := strings.TrimSpace(string(raw))
@@ -269,23 +243,24 @@ func parseExecutionPlan(raw json.RawMessage) (*executionPlan, error) {
 	return plan, nil
 }
 
-func (p *executionPlan) versionCandidates(repo string) ([]string, error) {
-	values := []string{}
-	for _, group := range p.VersionGroups {
-		if len(group.VersionFiles) == 0 && group.CurrentVersion != "" {
-			values = append(values, group.CurrentVersion)
-		}
-		for _, file := range group.VersionFiles {
-			value, err := readConfiguredVersion(repo, file)
-			if err != nil {
-				return nil, err
-			}
-			if value != "" {
-				values = append(values, value)
-			}
-		}
+// Independent version groups may be published together. They must still
+// resolve to distinct tags before any version write or commit.
+func (p *executionPlan) validateVersionScope(createTag bool) error {
+	if !createTag || !p.usesConfiguredVersionGroups() {
+		return nil
 	}
-	return values, nil
+	seen := map[string]bool{}
+	for _, group := range p.VersionGroups {
+		prefix := strings.TrimSpace(group.TagPrefix)
+		if prefix == "" {
+			prefix = group.ID
+		}
+		if prefix == "" || seen[prefix] {
+			return &Error{Code: "invalid_version_group", Message: "版本组没有唯一的 Tag 前缀：" + prefix}
+		}
+		seen[prefix] = true
+	}
+	return nil
 }
 
 func (g planVersionGroup) versionCandidates(repo string) ([]string, error) {

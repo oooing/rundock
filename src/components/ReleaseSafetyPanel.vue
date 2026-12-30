@@ -7,7 +7,8 @@ import ReleaseFilePreview from './ReleaseFilePreview.vue'
 import type { ReleaseCandidate, ReleaseFileCategory, ReleaseFileClassification, ReleaseManualDecision } from '@/types'
 const props = withDefaults(defineProps<{ignoreFile?:(file:ReleaseFileClassification)=>Promise<string>;ignoreFiles?:(files:ReleaseFileClassification[])=>Promise<string>;appId:string;intent:'formal'|'save-progress';checksEnabled?:boolean;locked?:boolean;cloudBuild?:boolean;findingDecisions?:Record<string,'allow'|'exclude'>;resolvingReview?:boolean;files: ReleaseFileClassification[]; selected: Record<string,boolean>; decisions: ReleaseManualDecision[]; candidate: ReleaseCandidate|null; busy: boolean; stale: boolean}>(),{checksEnabled:true,locked:false})
 const emit = defineEmits<{'update:checksEnabled':[enabled:boolean]; 'ignore-pending':[count:number]; choose:[file:ReleaseFileClassification,included:boolean]; recommend:[]; cancel:[]; refresh:[]; check:[]; exception:[finding:ReleaseCandidate['sensitiveFindings'][number],reason:string]}>()
-const category=ref<ReleaseFileCategory|null>(null)
+type FileTab = ReleaseFileCategory | 'outside'
+const category=ref<FileTab|null>(null)
 const fileTabsId=useId()
 const fileTabs=ref<HTMLElement|null>(null)
 const previewPath=ref<string|null>(null)
@@ -63,14 +64,20 @@ async function showPendingFiles(){
 function reviewDecision(file:ReleaseFileClassification){
   return props.decisions.find(item=>item.path===file.path && item.contentFingerprint===file.contentFingerprint)?.decision
 }
-const categories = computed<Array<{id:ReleaseFileCategory;label:string}>>(()=>[
-  {id:'review',label:tr('待确认')},{id:'recommend',label:tr('推荐提交')},{id:'local',label:tr('本地资料')},{id:'sensitive',label:tr('敏感阻断')},
+const categories = computed<Array<{id:FileTab;label:string}>>(()=>[
+  {id:'review',label:tr('待确认')},{id:'recommend',label:tr('推荐提交')},{id:'outside',label:tr('其他改动')},{id:'local',label:tr('本地资料')},{id:'sensitive',label:tr('敏感阻断')},
 ])
-const groups = computed(() => categories.value.map(category=> ({...category, files:props.files.filter(file=>file.category===category.id),
-  selectedCount:props.files.filter(file=>file.category===category.id && props.selected[file.path]).length})))
+const groups = computed(() => categories.value.map(category => {
+  const files = props.files.filter(file => (file.outsideSelection ? 'outside' : file.category) === category.id)
+  return { ...category, files, selectedCount: files.filter(file => props.selected[file.path]).length }
+}))
 const visibleGroups=computed(()=>groups.value.filter(group=>group.id==='review' || group.id==='recommend' || group.files.length || group.id===activeCategory.value))
 const unresolved = computed(()=>props.files.filter(file=>file.category==='review' && !props.decisions.some(decision=>decision.path===file.path && decision.contentFingerprint===file.contentFingerprint)))
 const activeCategory = computed(()=>category.value ?? (unresolved.value.length ? 'review' : 'recommend'))
+watch(groups, items => {
+  if (category.value === 'outside' && !items.some(item => item.id === 'outside' && item.files.length))
+    category.value = null
+})
 watch(activeCategory,()=>{closeBulkHelp();previewPath.value=null;if(fileList.value)fileList.value.scrollTop=0})
 async function onFileTabKeydown(event:KeyboardEvent){
   const keys=['ArrowLeft','ArrowRight','Home','End']
@@ -185,6 +192,7 @@ function chooseReview(file:ReleaseFileClassification,event:Event){
       </template>
     </div>
     <div :id="`${fileTabsId}-panel`" ref="fileList" class="file-groups" role="tabpanel" :aria-labelledby="`${fileTabsId}-tab-${activeCategory}`" tabindex="0">
+        <p v-if="activeCategory==='outside'" class="local-help">{{tr('其他平台和无法归属的改动默认留在本机。需要一起发布时可单独勾选。')}}</p>
         <template v-if="activeCategory==='local'">
           <p class="local-help">{{tr('默认不提交，也未加入忽略；文件仍保留。')}}</p>
           <template v-if="!openedDirectory">
@@ -223,7 +231,7 @@ function chooseReview(file:ReleaseFileClassification,event:Event){
       <div class="safety-head"><label class="check-toggle"><input type="checkbox" role="switch" :checked="checksEnabled" :disabled="busy || locked" aria-describedby="release-check-help" @change="emit('update:checksEnabled',($event.target as HTMLInputElement).checked)" /><strong>{{tr('启用检查')}}</strong></label><span v-if="!checksEnabled || stale || displayStatus !== 'pending'" :class="!checksEnabled?'stale':stale?'stale':displayStatus">{{!checksEnabled?tr('未检查'):stale?tr('需重新检查'):displayStatus==='blocked'?tr('待处理'):labels[displayStatus]||displayStatus}}</span></div>
       <p id="release-check-help">{{checksEnabled?busy?tr('正在检查所选文件、私密信息、配套文件和项目测试。'):tr('提交前检查所选内容；已通过且内容未变时，直接沿用结果。'):tr('不检查敏感信息、遗漏文件和测试；Git、版本校验及云端检查不受影响。')}}</p>
       <p v-if="checksEnabled && stale">{{tr('文件或发布范围已变化，下次提交时会自动重新检查。')}}</p>
-      <p v-if="checksEnabled && candidate?.accepted && !candidate.checksSkipped && !stale && !busy" class="passed">{{cloudBuild?tr('本地检查已通过。GitHub 构建会在发布后执行，结果另行显示。'):tr('发布前检查已通过。')}}</p>
+      <p v-if="checksEnabled && candidate?.accepted && !candidate.sync?.resolution && !candidate.checksSkipped && !stale && !busy" class="passed">{{cloudBuild?tr('本地检查已通过。GitHub 构建会在发布后执行，结果另行显示。'):tr('发布前检查已通过。')}}</p>
       <ReleaseCheckIssues v-if="checksEnabled && candidate && !candidate.checksSkipped" :app-id="appId" :candidate="candidate" :files="files" :selected="selected" :busy="busy" :stale="stale" :finding-decisions="findingDecisions" :resolving-review="resolvingReview" @review="showPendingFiles" @choose="(file,included)=>emit('choose',file,included)" @check="emit('check')" @exception="(finding,reason)=>emit('exception',finding,reason)" />
     </div>
   </div>

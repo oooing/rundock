@@ -1,11 +1,12 @@
 package probe
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/entry"
 )
 
 var (
@@ -20,14 +21,19 @@ var (
 
 // DeclaredRoles 读取入口脚本及其直接引用的一层脚本，提取明确声明的前后端端口。
 func DeclaredRoles(entryScript string) map[int]Role {
+	entryText, _ := entry.ReadText(entryScript)
+	return DeclaredRolesIn(entryScript, entryText)
+}
+
+func DeclaredRolesIn(entryScript, entryText string) map[int]Role {
 	roles := map[int]Role{}
 	conflicts := map[int]bool{}
-	entryText := readScript(entryScript)
 	scanDeclaredRoles(entryText, roles, conflicts)
 
 	// ponytail: 只跟一层脚本引用；出现多层启动器时再改成带去重的递归扫描。
 	for _, ref := range referencedScripts(entryScript, entryText) {
-		scanDeclaredRoles(readScript(ref), roles, conflicts)
+		text, _ := entry.ReadScript(ref)
+		scanDeclaredRoles(text, roles, conflicts)
 	}
 	return roles
 }
@@ -91,12 +97,4 @@ func referencedScripts(entryScript, text string) []string {
 		}
 	}
 	return out
-}
-
-func readScript(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }

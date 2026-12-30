@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"net/http"
 
 	"github.com/launcher-sidecar/internal/accesslink"
@@ -67,15 +68,15 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		apps, err := s.Store.ListApps()
+		apps, known, err := s.Store.Dashboard()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		// 附加运行态
+		update := s.readUpdateRecovery()
 		out := make([]map[string]any, 0, len(apps))
 		for _, a := range apps {
-			row := appView(a, s)
+			row := s.projectView(a, known[a.ID], nil, update.forApp(s, a))
 			out = append(out, row)
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -97,11 +98,11 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 			Name:        body.Name,
 			EntryScript: body.EntryScript,
 			Cwd:         body.Cwd,
-			AdapterType: defaultStr(body.AdapterType, "batch"),
+			AdapterType: cmp.Or(body.AdapterType, "batch"),
 			Cmd:         body.Cmd,
-			Args:        defaultArgs(body.Args),
+			Args:        defaultStrings(body.Args),
 			Env:         defaultEnv(body.Env),
-			Tags:        defaultTags(body.Tags),
+			Tags:        defaultStrings(body.Tags),
 			GroupID:     body.GroupID,
 			PortHints:   body.PortHints,
 			HealthURL:   body.HealthURL,
@@ -120,6 +121,7 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.runtimeMonitor.requestScan()
 		writeJSON(w, http.StatusCreated, appView(a, s))
 
 	default:
@@ -194,6 +196,8 @@ func (s *Server) handleAppDetail(w http.ResponseWriter, r *http.Request) {
 		s.handlePorts(w, r, id)
 	case "release/preflight":
 		s.handleReleasePreflight(w, r, id)
+	case "release/branch-sync":
+		s.handleReleaseBranchSync(w, r, id)
 	case "release/file-preview":
 		s.handleReleaseFilePreview(w, r, id)
 	case "release/ignore-file":
@@ -264,10 +268,9 @@ func (s *Server) handleAppRoot(w http.ResponseWriter, r *http.Request, id string
 			writeError(w, http.StatusBadRequest, "invalid body: "+err.Error())
 			return
 		}
-		if body.EntryScript != nil || body.Cwd != nil || body.AdapterType != nil || body.Cmd != nil || body.Args != nil || body.Env != nil || body.PortHints != nil || body.HealthURL != nil {
-			if s.rejectUpdateRecovery(w, id) {
-				return
-			}
+		launchChanged := body.EntryScript != nil || body.Cwd != nil || body.AdapterType != nil || body.Cmd != nil || body.Args != nil || body.Env != nil || body.PortHints != nil || body.HealthURL != nil
+		if launchChanged && s.rejectUpdateRecovery(w, id) {
+			return
 		}
 		a, err := s.Store.GetApp(id)
 		if err != nil || a == nil {
@@ -300,20 +303,28 @@ func (s *Server) handleAppRoot(w http.ResponseWriter, r *http.Request, id string
 			}
 			body.AccessLinks = &links
 		}
-		applyUpdate(a, &body)
-		// 若脚本路径或内容变了，重新计算哈希并要求重新确认
-		if body.EntryScript != nil && *body.EntryScript != "" {
-			if h, err := hashOf(*body.EntryScript); err == nil {
-				if a.ScriptHash != h {
-					a.ScriptHash = h
-					a.Confirmed = false
-					a.ConfirmedHash = ""
-				}
+		if body.EntryScript != nil && *body.EntryScript != "" && *body.EntryScript != a.EntryScript {
+			if s.Manager.Registry.IsRunning(a.ID) {
+				writeError(w, http.StatusConflict, "请先停止项目再更换启动文件")
+				return
 			}
+			cand, err := importer.Import(*body.EntryScript, s.Registry)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			a.EntryScript = cand.EntryScript
+			a.Cwd, a.AdapterType, a.Cmd, a.Args, a.Env, a.PortHints = cand.Cwd, cand.AdapterType, cand.Cmd, cand.Args, cand.Env, cand.PortHints
+			// A file choice cannot confirm new content. Preflight alone may sync the hash.
+			a.ScriptHash, a.ConfirmedHash, a.Confirmed = "", "", false
 		}
+		applyUpdate(a, &body)
 		if err := s.Store.UpdateApp(a); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if launchChanged {
+			s.runtimeMonitor.requestScan()
 		}
 		if s.Diagnostics != nil {
 			s.Diagnostics.Invalidate(id)
@@ -329,17 +340,32 @@ func (s *Server) handleAppRoot(w http.ResponseWriter, r *http.Request, id string
 		if s.rejectUpdateRecovery(w, id) {
 			return
 		}
-		// 运行中先停止
+		if err := s.Store.CheckRemovable(id); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if s.Manager.Registry.IsRunning(id) {
-			_ = s.Launcher.Stop(id)
+			if err := s.Launcher.Stop(id); err != nil {
+				writeError(w, http.StatusConflict, "项目未能停止，已保留项目："+err.Error())
+				return
+			}
+			if s.Manager.Registry.IsRunning(id) {
+				writeError(w, http.StatusConflict, "尚未确认项目已停止，已保留项目，请稍后重试")
+				return
+			}
 		}
 		if err := s.Store.DeleteApp(id); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if err == store.ErrReleaseActive {
+				status = http.StatusConflict
+			}
+			writeError(w, status, err.Error())
 			return
 		}
 		if s.Diagnostics != nil {
 			s.Diagnostics.Invalidate(id)
 		}
+		s.runtimeMonitor.requestScan()
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 
 	default:

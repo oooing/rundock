@@ -1,13 +1,18 @@
 package launcher
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/launcher-sidecar/internal/adapter"
 	"github.com/launcher-sidecar/internal/app"
 	"github.com/launcher-sidecar/internal/logbus"
+	"github.com/launcher-sidecar/internal/proc"
+	"github.com/launcher-sidecar/internal/recovery"
 	"github.com/launcher-sidecar/internal/security"
 	"github.com/launcher-sidecar/internal/store"
 )
@@ -321,4 +326,43 @@ func containsStr(xs []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestLaunchRechecksEntryAndRequestAfterObservation(t *testing.T) {
+	for _, action := range []string{"replacement", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			l, db := newTestLauncher(t, filepath.Join(dir, "test.db"))
+			id, path, original := seedApp(t, db, dir, "start.bat", "echo old")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			l.BeforeStart = func(context.Context, *store.App, recovery.LaunchScope) error {
+				if action == "cancel" {
+					cancel()
+					return nil
+				}
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeScript(t, path, "echo new")
+				return os.Chtimes(path, info.ModTime(), info.ModTime())
+			}
+			l.startProcess = func(context.Context, *proc.PreparedCommand, func([]string)) (*proc.Handle, error) {
+				t.Fatal("must not start the changed or canceled command")
+				return nil, nil
+			}
+			err := l.Start(ctx, id)
+			if action == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if action == "replacement" && (err == nil || !strings.Contains(err.Error(), "启动文件")) {
+				t.Fatal(err)
+			}
+			stored, err := db.GetApp(id)
+			if err != nil || stored.ConfirmedHash != original || stored.LastStatus == app.StatusStarting || l.Manager.Registry.IsRunning(id) {
+				t.Fatal("unexpected confirmation or running state", stored, err)
+			}
+		})
+	}
 }

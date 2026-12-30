@@ -146,7 +146,7 @@ server.serve_forever()
 		t.Fatal(err)
 	}
 	s.runtimeMonitor = &runtimeMonitor{gate: make(chan struct{}, 1), read: s.readProjectRuntimeSnapshot}
-	s.Launcher.BeforeStart = s.checkBeforeStart
+	s.Launcher.BeforeStart = s.validateLaunch
 	defer s.Launcher.Stop(a.ID)
 	request := func(endpoint, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", "/api/apps/"+a.ID+"/"+endpoint, strings.NewReader(body))

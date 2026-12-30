@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -91,64 +90,35 @@ func (s *Service) sealDeliveries(ctx context.Context, run *store.ReleaseRun, pla
 		if err != nil {
 			return err
 		}
+		artifactRun := plan.targetRun(run, target)
 		for _, check := range target.Verification {
-			s.log(run.ID, "event", target.Name+"：验证 "+check.Name)
-			seconds := check.TimeoutSeconds
-			if seconds == 0 {
-				seconds = 600
-			}
-			stepCtx, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
-			out, commandErr := runBuildCommand(stepCtx, working, expandTargetCommand(check.Command, run, plan, target))
-			cancel()
-			if out != "" {
-				s.log(run.ID, "stdout", redactSensitiveLog(out))
-			}
-			if commandErr != nil {
-				return &Error{Code: "artifact_verification_failed", Message: target.Name + " 的产物验证失败：" + check.Name}
+			if err := s.verifyArtifactCommand(ctx, &artifactRun, target, working, check); err != nil {
+				return err
 			}
 		}
-		artifactRun := *run
 		if plan.CandidateID != "" {
 			candidate := s.lookupCandidate(plan.CandidateID)
 			if candidate == nil {
 				return &Error{Code: "candidate_not_found", Message: "验证期间候选已失效，请重新构建"}
 			}
-			if err := validateCandidateBytes(candidate); err != nil {
+			if err := validateCandidateBytes(ctx, candidate); err != nil {
 				return &Error{Code: "build_changed_tree", Message: "产物验证命令修改了冻结源码，已停止发布"}
 			}
 		}
 		artifactRun.RepoRoot = root
-		if err = s.verifyFrozenTargetArtifacts(&artifactRun, target); err != nil {
+		if err = s.verifyFrozenTargetArtifacts(ctx, &artifactRun, target); err != nil {
 			return &Error{Code: "artifact_changed", Message: err.Error()}
 		}
 		artifacts, err := s.store.ReleaseArtifacts(run.ID)
 		if err != nil {
 			return err
 		}
-		matches := map[string]delivery.Source{}
-		for _, rule := range target.ArtifactRules {
-			pattern := expandTargetCommand(rule.Pattern, run, plan, target)
-			count := 0
-			for _, a := range artifacts {
-				if a.TargetID != target.ID {
-					continue
-				}
-				path, err := secureProjectPath(root, a.Path, false)
-				if err != nil {
-					return err
-				}
-				rel, err := filepath.Rel(working, path)
-				if err != nil {
-					return err
-				}
-				if globPattern(pattern).MatchString(filepath.ToSlash(rel)) {
-					count++
-					matches[path] = delivery.Source{TargetID: target.ID, Path: path, SHA256: a.SHA256}
-				}
-			}
-			if count < rule.Min || count > rule.Max {
-				return &Error{Code: "required_artifact_missing", Message: fmt.Sprintf("%s 必需产物 %s 需要 %d–%d 个，实际 %d 个", target.Name, pattern, rule.Min, rule.Max, count)}
-			}
+		if len(target.ArtifactRules) == 0 {
+			return &Error{Code: "required_artifact_missing", Message: target.Name + " 缺少必需产物规则"}
+		}
+		matches, err := matchedArtifacts(&artifactRun, target, artifacts)
+		if err != nil {
+			return err
 		}
 		d := target.Delivery
 		batch := delivery.Batch{RunID: run.ID, AppID: run.AppID, GroupID: target.VersionGroup, Repository: d.Repository, Account: d.Account, Commit: run.CommitSHA, Tag: version.TagName, Version: version.TargetVersion, Notes: plan.ReleaseNotes, Prerelease: d.Prerelease, MakeLatest: d.MakeLatest, Workflows: workflows}
@@ -164,7 +134,12 @@ func (s *Service) sealDeliveries(ctx context.Context, run *store.ReleaseRun, pla
 			}
 		}
 		groups[target.VersionGroup] = batch
-		for _, source := range matches {
+		for _, match := range matches {
+			path, err := secureProjectPath(root, match.file.Path, false)
+			if err != nil {
+				return err
+			}
+			source := delivery.Source{TargetID: target.ID, Path: path, SHA256: match.file.SHA256}
 			sources[target.VersionGroup] = append(sources[target.VersionGroup], source)
 		}
 	}
@@ -298,15 +273,6 @@ func (s *Service) sealedDeliveryReady(run *store.ReleaseRun, plan *executionPlan
 		}
 	}
 	return len(seen) == len(groups)
-}
-
-func (s *Service) failDelivery(run *store.ReleaseRun, stage string, err error) {
-	code, message := delivery.ErrorInfo(err)
-	if pe, ok := err.(*Error); ok {
-		code, message = pe.Code, pe.Message
-	}
-	s.log(run.ID, "error", message)
-	_ = s.store.UpdateReleaseRun(run.ID, "failed", stage, run.CommitSHA, code, message, true)
 }
 
 func (s *Service) RetrySync(ctx context.Context, runID string) error {

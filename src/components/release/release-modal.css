@@ -47,6 +47,8 @@
 @media (max-width: 720px) { .release-tabs { padding-left: 14px; padding-right: 14px; }.settings-panel > .block { padding: 14px; } }
 .repo-tag-summary { min-width: 0; overflow-wrap: anywhere; }
 .alert.error { white-space: pre-line; overflow-wrap: anywhere; }
+.release-preview { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; border-left: 3px solid var(--accent); background: var(--surface); font-size: 13px; line-height: 1.65; }
+.release-preview span { color: var(--text-dim); }
 .completion-banner.pending { border-color: color-mix(in srgb, var(--amber) 35%, transparent); background: color-mix(in srgb, var(--amber) 5%, var(--bg-elev)); }
 .completion-banner.pending .completion-icon { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
 .completion-banner.pending h3 { color: var(--text); }

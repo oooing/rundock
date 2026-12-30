@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/launcher-sidecar/internal/releaseconfig"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/projectpath"
+	"github.com/launcher-sidecar/internal/releaseconfig"
 )
 
 func samePath(a, b string) bool {
@@ -22,7 +24,7 @@ func canonicalRepositoryPath(path string) string {
 	if absolute, err := filepath.Abs(path); err == nil {
 		path = absolute
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	if resolved, err := projectpath.Resolve(path); err == nil {
 		path = resolved
 	}
 	return filepath.Clean(path)
@@ -63,7 +65,7 @@ func secureProjectPath(root, relativePath string, requireDir bool) (string, erro
 			if linkErr != nil {
 				return "", linkErr
 			}
-			if isPathLink(linkInfo) {
+			if projectpath.IsLink(linkInfo) {
 				return "", errors.New("项目内路径不能经过符号链接或目录联接")
 			}
 		}

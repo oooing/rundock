@@ -45,20 +45,20 @@ func TestPreviewAPIReadOnlyContract(t *testing.T) {
 }
 
 func TestPreviewOriginBoundary(t *testing.T) {
+	s := &Server{}
 	for _, origin := range []string{"", "http://127.0.0.1:1421", "http://localhost:1421", "http://tauri.localhost", "tauri://localhost", "http://[::1]:1421"} {
-		if !previewOriginAllowed(origin) {
+		r := httptest.NewRequest(http.MethodGet, "/preview", nil)
+		r.Header.Set("Origin", origin)
+		if !s.trustedOrigin(r) {
 			t.Errorf("rejected local %s", origin)
 		}
 	}
 	for _, origin := range []string{"null", "https://evil.example", "http://localhost.evil.example", "file:///tmp", "http://evil@localhost", "http://localhost/?evil"} {
-		if previewOriginAllowed(origin) {
-			t.Errorf("allowed %s", origin)
-		}
 		r := httptest.NewRequest(http.MethodGet, "/preview", nil)
 		r.Header.Set("Origin", origin)
 		w := httptest.NewRecorder()
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		(&Server{}).handleReleaseFilePreview(w, r, "app")
+		s.handleReleaseFilePreview(w, r, "app")
 		if w.Code != http.StatusForbidden || w.Header().Get("Access-Control-Allow-Origin") != "" || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal("invalid preview boundary")
 		}

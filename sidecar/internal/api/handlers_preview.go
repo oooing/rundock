@@ -1,16 +1,11 @@
 package api
 
-import (
-	"net/http"
-	"net/url"
-)
+import "net/http"
 
 func (s *Server) handleReleaseFilePreview(w http.ResponseWriter, r *http.Request, appID string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// This read endpoint must not expose local file contents to arbitrary websites,
-	// even though legacy API middleware permits broad cross-origin requests.
-	if !previewOriginAllowed(r.Header.Get("Origin")) {
+	if !s.trustedOrigin(r) {
 		w.Header().Del("Access-Control-Allow-Origin")
 		writeError(w, http.StatusForbidden, "preview origin not allowed")
 		return
@@ -27,31 +22,10 @@ func (s *Server) handleReleaseFilePreview(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, preview)
 }
 
-func previewOriginAllowed(origin string) bool {
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	if err != nil || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	if u.Scheme == "tauri" && u.Host == "localhost" {
-		return true
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
-	}
-	switch u.Hostname() {
-	case "localhost", "127.0.0.1", "::1", "tauri.localhost":
-		return true
-	}
-	return false
-}
-
 func (s *Server) handleFindingContext(w http.ResponseWriter, r *http.Request, appID string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !previewOriginAllowed(r.Header.Get("Origin")) {
+	if !s.trustedOrigin(r) {
 		w.Header().Del("Access-Control-Allow-Origin")
 		writeError(w, http.StatusForbidden, "preview origin not allowed")
 		return

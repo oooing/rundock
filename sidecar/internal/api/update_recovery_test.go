@@ -94,3 +94,32 @@ func TestUpdateRecoveryLocksQueuedProjectsAndReleasesConfirmedResults(t *testing
 		t.Fatal("archived result must clear the card state")
 	}
 }
+
+func TestRecoveryKeepsLaterResultAndRejectsAmbiguousRecords(t *testing.T) {
+	s := restartTestServer(t)
+	path := filepath.Join(s.Store.DataDir(), "desktop-update.json")
+	for _, raw := range []string{`{}`, `null`, `{"phase":"restoring"}`, `{"phase":"restoring","remaining":[{}]}`} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !s.rejectUpdateRecovery(httptest.NewRecorder(), "p") {
+			t.Fatalf("unlocked for %s", raw)
+		}
+	}
+	raw := `{"phase":"finished","remaining":[{"id":"p","name":"A"},{"id":"q","name":"A"}],"failures":["A：p failure","A：q failure"]}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := s.readUpdateRecovery()
+	if message := r.forApp(s, &store.App{ID: "p"}).Message; strings.Contains(message, "failure") {
+		t.Fatal("wrong error attributed", message)
+	}
+	later := r.finishedAt.Add(100 * time.Microsecond).UTC().Format(time.RFC3339Nano)
+	earlier := r.finishedAt.Add(-time.Second).UTC().Format(time.RFC3339Nano)
+	if r.forApp(s, &store.App{ID: "p", LastStartedAt: &later}) != nil {
+		t.Fatal("manual start result hidden after exit")
+	}
+	if r.forApp(s, &store.App{ID: "q", LastStartedAt: &earlier}) == nil {
+		t.Fatal("automatic failure disappeared")
+	}
+}

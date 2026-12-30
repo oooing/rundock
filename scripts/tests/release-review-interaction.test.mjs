@@ -25,12 +25,13 @@ function fixture(findings = [finding]) {
   installState(ctx)
   Object.assign(ctx, {
     savePreparation: async () => {},
+    smartSync: ref(false), outsidePaths: ref(new Set()),
     selectedPaths: ref(['tests/password.py']), primaryTargetVersion: ref('1.2.40'),
     plannedVersions: ref([{ versionGroupId: 'pc', targetVersion: '1.2.40' }]),
     selectedTargets: ref([{ targetId: 'desktop-local', build: true }]), messageOf: String,
   })
   ctx.preflight.value = { statusFingerprint: 'source-1' }
-  installer('candidate', 'installCandidate', { api, tr: text => text, computed, nextTick })(ctx)
+  installer('candidate', 'installCandidate', { api, ApiError: class ApiError extends Error {}, tr: text => text, computed, nextTick })(ctx)
   ctx.candidate.value = { id: 'existing', status: 'blocked', accepted: false, sensitiveFindings: findings, dependencyFindings: [], checkResults: [] }
   ctx.candidateSignature.value = ctx.currentCandidateSignature.value
   const passed = { ...ctx.candidate.value, status: 'passed', accepted: true, sensitiveFindings: [] }

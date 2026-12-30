@@ -1,79 +1,22 @@
 <script setup lang="ts">
 import { tr } from '@/i18n'
 
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api } from '@/api/http'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRunLogs } from '@/composables/useRunLogs'
 import { useAppsStore } from '@/stores/apps'
-import type { LogEntry } from '@/types'
 
 const props = defineProps<{ appId: string }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
 const apps = useAppsStore()
 
-const historyLogs = ref<LogEntry[]>([])
-const liveLogs = ref<LogEntry[]>([])
-const keyword = ref('')
-const autoScroll = ref(true)
-const loading = ref(false)
-const runId = ref('')
-const sinceId = ref(0)
 const bodyRef = ref<HTMLElement | null>(null)
 const drawerRef = ref<HTMLElement | null>(null)
 let previousFocus: HTMLElement | null = null
 
 const app = computed(() => apps.apps.find((a) => a.id === props.appId))
-const combined = computed(() => {
-  // 合并历史与实时。优先按 id 去重；id 缺失/为 0 时用 ts+stream+text 兜底，避免实时日志互相覆盖。
-  const map = new Map<string, LogEntry>()
-  const keyOf = (l: LogEntry, fallbackIdx: number) => {
-    if (l.id && l.id > 0) return `id:${l.id}`
-    return `f:${l.ts}|${l.stream}|${l.text}|${fallbackIdx}`
-  }
-  let i = 0
-  for (const l of historyLogs.value) map.set(keyOf(l, i++), l)
-  for (const l of liveLogs.value) map.set(keyOf(l, i++), l)
-  return [...map.values()].sort((a, b) => {
-    if (a.id && b.id && a.id !== b.id) return a.id - b.id
-    return (a.ts || '').localeCompare(b.ts || '')
-  })
-})
-
-const filtered = computed(() => {
-  if (!keyword.value) return combined.value
-  const kw = keyword.value.toLowerCase()
-  return combined.value.filter((l) => l.text.toLowerCase().includes(kw))
-})
-
-async function loadHistory() {
-  loading.value = true
-  try {
-    const r = await api.logs(props.appId, { limit: 500, keyword: keyword.value || undefined })
-    runId.value = r.runId
-    historyLogs.value = r.logs || []
-    if (historyLogs.value.length) {
-      sinceId.value = historyLogs.value[historyLogs.value.length - 1].id
-    }
-  } finally {
-    loading.value = false
-  }
-}
-
-// 订阅 store 的实时日志
-watch(
-  () => apps.liveLogs[props.appId],
-  (arr) => {
-    if (arr && arr.length) {
-      liveLogs.value = arr
-      if (autoScroll.value) nextTick(scrollBottom)
-    }
-  },
-  { deep: true }
-)
-
-function scrollBottom() {
-  if (bodyRef.value) bodyRef.value.scrollTop = bodyRef.value.scrollHeight
-}
+const { keyword, autoScroll, filtered, loading, error, loadHistory, previousPage, clearAndReload } =
+  useRunLogs(() => props.appId, app, bodyRef)
 
 function levelTag(level: string) {
   if (level === 'error') return 'ERR'
@@ -82,19 +25,9 @@ function levelTag(level: string) {
   return '   '
 }
 
-async function clearAndReload() {
-  apps.clearLiveLogs(props.appId)
-  liveLogs.value = []
-  keyword.value = ''
-  await loadHistory()
-  nextTick(scrollBottom)
-}
-
-onMounted(async () => {
+onMounted(() => {
   previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   drawerRef.value?.focus()
-  await loadHistory()
-  nextTick(scrollBottom)
 })
 
 onUnmounted(() => {
@@ -127,12 +60,13 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <div class="d-body" ref="bodyRef">
+      <div class="d-body" ref="bodyRef" @scroll.passive="previousPage">
         <p v-if="app?.runtimeCheck?.state === 'running'" class="no-logs">{{ tr('当前仅显示已保存的历史日志，未连接到现有进程的实时输出。') }}</p>
-        <div v-if="filtered.length === 0 && !loading" class="no-logs">{{ tr("暂无日志") }}</div>
+        <div v-if="error" class="no-logs" role="alert">{{ error }}</div>
+        <div v-else-if="filtered.length === 0 && !loading" class="no-logs">{{ tr("暂无日志") }}</div>
         <div
-          v-for="l in filtered"
-          :key="l.id"
+          v-for="(l, index) in filtered"
+          :key="l.id || `local-${index}`"
           class="log-line"
           :class="[l.stream, l.level]"
         >

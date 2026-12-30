@@ -287,3 +287,43 @@ func createReleaseTestApp(t *testing.T, s *Store, id string) {
 		t.Fatal(err)
 	}
 }
+
+func TestReleaseAndTargetsSaveTogetherAndBlockDeletionUntilFinished(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "atomic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	createReleaseTestApp(t, s, "app")
+	run := &ReleaseRun{ID: "release", AppID: "app", Status: "queued", SelectedTargets: []ReleaseTargetSelection{{TargetID: "first"}, {TargetID: "second"}}}
+	if _, err = s.db.Exec("CREATE TRIGGER reject_second BEFORE INSERT ON release_target_runs WHEN NEW.target_id = 'second' BEGIN SELECT RAISE(ABORT, 'test failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.CreateReleaseRun(run); err == nil {
+		t.Fatal("expected target failure")
+	}
+	if got, err := s.GetReleaseRun(run.ID); err != nil || got != nil {
+		t.Fatalf("partial release %v %v", got, err)
+	}
+	if _, err = s.db.Exec("DROP TRIGGER reject_second"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.CreateReleaseRun(run); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DeleteApp("app"); err != ErrReleaseActive {
+		t.Fatalf("active release removed: %v", err)
+	}
+	if rows, err := s.ReleaseTargetRuns(run.ID); err != nil || len(rows) != 2 {
+		t.Fatalf("missing checkpoints: %v %v", rows, err)
+	}
+	if err = s.UpdateReleaseRun(run.ID, "succeeded", "completed", "", "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DeleteApp("app"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpdateReleaseRun(run.ID, "running", "pushing_tag", "", "", "", false); err != sql.ErrNoRows {
+		t.Fatalf("lost checkpoint: %v", err)
+	}
+}

@@ -14,13 +14,18 @@ export function installSubmission(ctx: ReleaseContext) {
         const confirmedPlan = ctx.submissionPlanSignature.value;
         let stopped = true;
         try {
-            await ctx.savePreparation('checking');
-            const checked = ctx.candidateReady.value || await ctx.inspectCandidate();
+            const alreadyReviewed = ctx.candidateReady.value;
+            const checked = alreadyReviewed || await ctx.inspectCandidate();
             if (ctx.disposed)
                 return;
-            if (!checked || !ctx.candidateReady.value) {
+            if (!checked || !ctx.candidateReady.value || ctx.error.value) {
                 if (!ctx.error.value && !ctx.candidateNeedsAttention.value && ctx.candidate.value?.status !== 'cancelled')
                     ctx.error.value = tr('尚未提交：检查未完成或结果已失效，请重新检查。');
+                return;
+            }
+            const sync = ctx.candidate.value?.sync;
+            if (!alreadyReviewed && sync && (sync.resolution || sync.behind > 0 || sync.ahead > 0 || confirmedPlan !== ctx.submissionPlanSignature.value)) {
+                ctx.versionPlanNotice.value = tr('已重新核对远端，请确认预览后再发布。');
                 return;
             }
             if (confirmedPlan !== ctx.submissionPlanSignature.value || !ctx.canPublish.value) {
@@ -38,40 +43,45 @@ export function installSubmission(ctx: ReleaseContext) {
             ctx.autoSubmitting.value = false;
             if (stopped && !ctx.disposed) {
                 await nextTick();
-                if (ctx.error.value || ctx.versionPlanNotice.value)
+                if (ctx.candidate.value?.sync?.resolution && !ctx.error.value && !ctx.reviewStale.value)
+                    ctx.bodyRef.value?.querySelector('.release-resolution')?.scrollIntoView({ block: 'center' });
+                else if (ctx.error.value || ctx.versionPlanNotice.value)
                     ctx.bodyRef.value?.scrollTo({ top: 0 });
                 else
                     ctx.bodyRef.value?.querySelector('.candidate-result')?.scrollIntoView({ block: 'center' });
-                try { await ctx.savePreparation(ctx.error.value ? 'error' : ctx.candidateReady.value ? 'ready' : ctx.candidate.value?.status === 'cancelled' ? 'cancelled' : 'blocked'); }
-                catch(reason) { ctx.error.value = tr('无法保存发布准备记录，请检查本机服务后重试。') + ' ' + ctx.messageOf(reason); }
             }
         }
     };
     ctx.publish = async function () {
-        const pf = ctx.preflight.value;
-        if (!pf || !ctx.canPublish.value)
-            return;
+        if (ctx.disposed || ctx.publishing.value || !ctx.preflight.value || !ctx.canPublish.value) return;
+        // The candidate and submission share exactly one version, target and
+        // file plan. Freeze it before any async write or preference watcher.
+        const snapshot = () => JSON.stringify({
+            ...ctx.candidateRequest.value, candidateId: ctx.candidate.value?.id,
+            commitMessage: ctx.commitMessage.value,
+            releaseNotes: ctx.createTag.value ? ctx.releaseNotes.value.trim() : '',
+            releaseNotesConfirmed: ctx.createTag.value,
+            externalActionsConfirmed: ctx.hasExternalAction.value,
+        });
+        const payload = snapshot();
+        const appId = ctx.props.app.id;
+        const verify = () => {
+            if (ctx.disposed || ctx.props.app.id !== appId || payload !== snapshot())
+                throw new Error(tr('发布内容已变化，请核对后再次确认。'));
+        };
         ctx.publishing.value = true;
         ctx.error.value = '';
         ctx.errorCode.value = '';
         ctx.versionPlanNotice.value = '';
         let requestSent = false;
         try {
-            await api.saveReleaseProfile(ctx.props.app.id, ctx.profileBody());
+            await api.saveReleaseProfile(appId, ctx.profileBody());
+            verify();
             await ctx.savePreparation('submitting');
+            verify();
             rememberReleaseSession({ appId: ctx.props.app.id, submittedAt: Date.now() });
             requestSent = true;
-            const run = await api.createRelease(ctx.props.app.id, {
-                ...ctx.candidateRequest.value, candidateId: ctx.candidate.value?.id,
-                targetVersion: ctx.createTag.value ? ctx.primaryTargetVersion.value : '',
-                versions: ctx.createTag.value ? ctx.plannedVersions.value.map((version) => ({ versionGroupId: version.versionGroupId, targetVersion: version.targetVersion })) : [],
-                createTag: ctx.createTag.value, versionMode: ctx.versionMode.value,
-                buildMode: ctx.gitOnly.value ? 'none' : ctx.buildMode.value, pushRemote: ctx.pushRemote.value,
-                selectedTargets: ctx.selectedTargets.value, selectedPaths: ctx.selectedPaths.value, commitMessage: ctx.commitMessage.value, statusFingerprint: pf.statusFingerprint,
-                releaseNotes: ctx.createTag.value ? ctx.releaseNotes.value.trim() : '',
-                releaseNotesConfirmed: ctx.createTag.value,
-                externalActionsConfirmed: ctx.hasExternalAction.value,
-            });
+            const run = await api.createRelease(appId, JSON.parse(payload));
             if (!ctx.disposed) {
                 ctx.showRun(run);
                 // The release row is authoritative even if saving navigation state fails.
@@ -112,7 +122,7 @@ export function installSubmission(ctx: ReleaseContext) {
                 ctx.errorCode.value = reason instanceof ApiError ? reason.code : '';
                 if (ctx.errorCode.value === 'status_changed')
                     ctx.preflightStale.value = true;
-                if (['status_changed', 'candidate_stale', 'candidate_not_found', 'candidate_not_accepted'].includes(ctx.errorCode.value) && ctx.candidate.value) {
+                if (['status_changed', 'candidate_stale', 'candidate_not_found', 'candidate_not_accepted', 'release_sync_changed', 'remote_destination_changed'].includes(ctx.errorCode.value) && ctx.candidate.value) {
                     ctx.candidate.value = { ...ctx.candidate.value, status: 'stale', accepted: false, canSaveProgress: false };
                     ctx.candidateSignature.value = '';
                     ctx.reviewSignature.value = '';

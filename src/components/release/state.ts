@@ -16,6 +16,7 @@ export function installState(ctx: ReleaseContext) {
     ctx.unstageNotice = ref('');
     ctx.error = ref('');
     ctx.errorCode = ref('');
+    ctx.mergeReview = ref(null);
     ctx.versionPlanNotice = ref('');
     ctx.preflight = ref<ReleasePreflight | null>(null);
     ctx.history = ref<ReleaseRun[]>([]);

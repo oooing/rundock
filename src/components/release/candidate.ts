@@ -1,4 +1,4 @@
-import { api } from '@/api/http';
+import { api, ApiError } from '@/api/http';
 import { tr } from '@/i18n';
 import type { ReleaseCandidate, ReleaseCandidateRequest, ReleaseCheckProfile, ReleaseFileClassification, ReleaseFileRule } from '@/types';
 import { hasReleaseIssues } from '@/utils/releaseIssues';
@@ -18,8 +18,14 @@ export function installCandidate(ctx: ReleaseContext) {
         { key: 'publish', label: tr("上传"), hint: tr("上传到发布平台"), risky: true },
         { key: 'deploy', label: tr("部署上线"), hint: tr("让线上用户看到新版"), risky: true },
     ]));
-    ctx.safetyFiles = computed(() => ctx.candidate.value && !ctx.candidateStale.value ? ctx.candidate.value.classifications : ctx.preflight.value?.classifications || []);
+    ctx.safetyFiles = computed(() => {
+        const files = ctx.candidate.value && !ctx.candidateStale.value ? ctx.candidate.value.classifications : ctx.preflight.value?.classifications || [];
+        if (!ctx.outsidePaths.value.size) return files;
+        return files.map(file => file.category === 'recommend' && ctx.outsidePaths.value.has(file.path)
+            ? { ...file, outsideSelection: true } : file);
+    });
     ctx.candidateRequest = computed<ReleaseCandidateRequest>(() => ({
+        smartSync: ctx.smartSync.value || undefined,
         skipChecks: !ctx.checksEnabled.value,
         intent: ctx.releaseIntent.value, statusFingerprint: ctx.preflight.value?.statusFingerprint || '', selectedPaths: ctx.selectedPaths.value,
         manualDecisions: ctx.manualDecisions.value, sensitiveExceptions: ctx.sensitiveExceptions.value, targetVersion: ctx.createTag.value ? ctx.primaryTargetVersion.value : '',
@@ -162,15 +168,23 @@ export function installCandidate(ctx: ReleaseContext) {
             ctx.ignoringFile.value = false;
         }
     };
-    ctx.inspectCandidate = async function (reuseReview = false) {
+    ctx.inspectCandidate = async function (reuseReview = false, approval?: string) {
         if (ctx.checkingCandidate.value || ctx.ignoringFile.value || !ctx.preflight.value)
             return false;
         ctx.checkingCandidate.value = true;
         ctx.error.value = '';
+        ctx.errorCode.value = '';
+        ctx.mergeReview.value = null;
+        ctx.versionPlanNotice.value = '';
         const epoch = ++ctx.candidateEpoch;
         const controller = new AbortController();
         ctx.candidateAbort = controller;
         try {
+            // Invalidate a previously accepted repair before any asynchronous work.
+            if (reuseReview !== true && ctx.candidate.value?.sync?.resolution) {
+                ctx.candidate.value = null;
+                ctx.candidateSignature.value = '';
+            }
             await ctx.savePreparation('checking');
             if (ctx.disposed || epoch !== ctx.candidateEpoch) return false;
             const previous = ctx.candidateSignature.value ? JSON.parse(ctx.candidateSignature.value) : null;
@@ -184,6 +198,10 @@ export function installCandidate(ctx: ReleaseContext) {
                 request = current;
                 prepared = await api.reviewReleaseCandidate(ctx.props.app.id, ctx.candidate.value!.id, request.sensitiveExceptions, controller.signal);
             } else {
+                if (reuseReview === true && ctx.candidate.value?.sync?.resolution) {
+                    ctx.candidate.value = null;
+                    ctx.candidateSignature.value = '';
+                }
                 await api.saveReleaseProfile(ctx.props.app.id, ctx.profileBody());
                 if (ctx.disposed || epoch !== ctx.candidateEpoch)
                     return false;
@@ -192,7 +210,25 @@ export function installCandidate(ctx: ReleaseContext) {
                     return false;
                 ctx.applyPreflight(fresh, false, true);
                 request = JSON.parse(JSON.stringify(ctx.candidateRequest.value)) as ReleaseCandidateRequest;
-                prepared = await api.prepareReleaseCandidate(ctx.props.app.id, request, controller.signal);
+                const previewRequest = approval ? { ...request, mergeApproval: approval } : request;
+                prepared = await api.prepareReleaseCandidate(ctx.props.app.id, previewRequest, controller.signal);
+                if (ctx.disposed || epoch !== ctx.candidateEpoch) return false;
+                if (request.smartSync) {
+                    if (!prepared.sync)
+                        throw new Error(tr('当前后端不支持隔离发布，请更新后重新预览。'));
+                    if (JSON.stringify(request) !== ctx.currentCandidateSignature.value)
+                        throw new Error(tr('发布内容已变化，请核对后再次确认。'));
+                    for (const version of prepared.sync.versions) {
+                        const pf = ctx.preflight.value!;
+                        pf.suggestedVersions[version.versionGroupId] = version.suggestedVersion;
+                        if (version.prefix) pf.latestGroupTags[version.versionGroupId] = version.latestTag;
+                        else {
+                            pf.latestTag = version.latestTag;
+                            pf.suggestedVersion = version.suggestedVersion;
+                        }
+                    }
+                    request = JSON.parse(ctx.currentCandidateSignature.value) as ReleaseCandidateRequest;
+                }
             }
             if (ctx.disposed || epoch !== ctx.candidateEpoch)
                 return false;
@@ -233,10 +269,11 @@ export function installCandidate(ctx: ReleaseContext) {
         catch (reason) {
             if (!ctx.disposed && epoch === ctx.candidateEpoch) {
                 ctx.error.value = ctx.messageOf(reason);
+                ctx.errorCode.value = reason instanceof ApiError ? reason.code : '';
+                ctx.mergeReview.value = reason instanceof ApiError ? reason.mergeReview ?? null : null;
                 if (ctx.candidate.value)
                     ctx.candidate.value = { ...ctx.candidate.value, status: 'stale', accepted: false, canSaveProgress: false };
             }
-            ;
             return false;
         }
         finally {

@@ -38,6 +38,7 @@ let startupUpdateStarted = false
 const checkRetryDelays = [10_000, 30_000, 60_000]
 let checkingUpdate = false
 let stagePending = false
+let unconfirmedStage: 'ready' | 'scheduled' | undefined
 let cancelPending = false
 let confirmationPhase: 'ready' | 'scheduled' | 'installed' = 'ready'
 let reportTimer: ReturnType<typeof setTimeout> | undefined
@@ -87,7 +88,12 @@ export function refreshUpdateStatus({ background = false }: UpdateOptions = {}):
         // A verified obsolete result can be archived by the native layer.
         // Native reconciliation can archive a completed restore before the UI
         // ever observes its intermediate finished report.
-        if (hasInstalledRecord() || ['restoring', 'finished'].includes(appUpdate.phase)) {
+        if (appUpdate.phase === 'staging' && !stagePending && unconfirmedStage) {
+          // A previous IPC failure was ambiguous. A successful read with no
+          // persisted work is now the first safe point to offer a manual retry.
+          appUpdate.phase = unconfirmedStage
+          unconfirmedStage = undefined
+        } else if (hasInstalledRecord() || ['restoring', 'finished'].includes(appUpdate.phase)) {
           appUpdate.report = null; appUpdate.info = null; appUpdate.error = ''
           appUpdate.plan = null
           appUpdate.phase = 'current'
@@ -179,6 +185,7 @@ export async function stageAppUpdate() {
   if (busy() || !appUpdate.info || appUpdate.info.installedLocally || !['ready', 'scheduled', 'confirming'].includes(appUpdate.phase)) return
   const previous = appUpdate.phase === 'confirming' ? confirmationPhase : appUpdate.phase
   stagePending = true
+  unconfirmedStage = undefined
   invalidateStatus()
   appUpdate.phase = 'staging'; appUpdate.error = ''; appUpdate.plan = null
   pollStatus()
@@ -193,7 +200,10 @@ export async function stageAppUpdate() {
     appUpdate.error = String(e)
     try {
       if (!await refreshUpdateStatus({ background: true })) appUpdate.phase = previous
-    } catch { /* Unknown outcome: keep staging and poll, never submit another installer. */ }
+    } catch {
+      // Do not offer a second submission until the native journal is readable.
+      if (previous === 'scheduled' || previous === 'ready') unconfirmedStage = previous
+    }
     if (appUpdate.phase !== 'installed' && !appUpdate.error) appUpdate.error = String(e)
   } finally {
     stagePending = false
@@ -243,6 +253,15 @@ export async function retryUpdateRestore() {
   if (busy() || appUpdate.phase !== 'finished' || !appUpdate.report?.remaining.length) return
   invalidateStatus()
   appUpdate.phase = 'restoring'; appUpdate.error = ''
-  try { await invoke('retry_update_restore'); await refreshUpdateStatus({ background: true }) }
-  catch (e) { appUpdate.phase = 'finished'; appUpdate.error = String(e) }
+  let failure = ''
+  try { await invoke('retry_update_restore') }
+  catch (error) { failure = String(error) }
+  try {
+    await refreshUpdateStatus({ background: true })
+    if (failure && ['finished'].includes(appUpdate.phase)) appUpdate.error = failure
+  } catch (error) {
+    // An unavailable status read says nothing about the restore outcome.
+    // Keep locks and regular status polling. Only the user can request a retry.
+    appUpdate.error = failure || String(error)
+  }
 }

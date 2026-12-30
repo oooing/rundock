@@ -34,6 +34,12 @@ func (s *Service) Get(ctx context.Context, appID string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.ReadRoot(ctx, root, repoFound)
+}
+
+// ReadRoot loads the same manifest or detected proposal when the caller has
+// already resolved the project root. Never accept a root from a UI request.
+func (s *Service) ReadRoot(ctx context.Context, root string, repoFound bool) (*Config, error) {
 	path := filepath.Join(root, filepath.FromSlash(ManifestPath))
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -1,26 +1,46 @@
 package launcher
 
 import (
+	"context"
 	"fmt"
 	"github.com/launcher-sidecar/internal/app"
 	"github.com/launcher-sidecar/internal/logbus"
 	"github.com/launcher-sidecar/internal/probe"
 	"github.com/launcher-sidecar/internal/store"
+	"maps"
+	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
+
+// RefreshStarting wakes only unresolved runs after new process evidence is
+// available. Periodic ticks remain the fallback for slow builds and restarts.
+func (l *Launcher) RefreshStarting() {
+	for _, rt := range l.Manager.Registry.All() {
+		if rt.GetStatus() != app.StatusStarting {
+			continue
+		}
+		l.mu.Lock()
+		rs := l.runs[rt.AppID]
+		if rs != nil && rs.runID == rt.RunID {
+			select {
+			case rs.scan <- struct{}{}:
+			default:
+			}
+		}
+		l.mu.Unlock()
+	}
+}
 
 // watchServices 多服务监测核心循环。
 // 周期性扫描本进程树新增的所有监听端口，每个端口记为一个 service 并做健康检查。
 // 项目状态按必要服务综合：显式 ready 声明以外的端口仅供辅助观察。
 //
 // 与旧逻辑区别：不再只盯第一个端口，而是发现全部端口，每个独立判定，综合出项目状态。
-func (l *Launcher) watchServices(appID string, rt *app.Runtime, before []probe.PortListener, manualRoles map[int]string, declaredRoles map[int]probe.Role, hintedPorts map[int]bool, col *logbus.Collector, readiness *startupReadiness) {
+func (l *Launcher) watchServices(ctx context.Context, scan <-chan struct{}, appID string, rt *app.Runtime, before []probe.PortListener, manualRoles map[int]string, declaredRoles map[int]probe.Role, hintedPorts map[int]bool, col *logbus.Collector, readiness *startupReadiness) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
-	rejectedPorts := map[int]int{}             // port -> PID；同一进程的非服务端口不重复探测
 	checks := map[string]*serviceHealthCheck{} // 仅由本次运行的监测循环使用
 	scanRound := 0
 	for port, url := range readiness.urls {
@@ -47,22 +67,25 @@ func (l *Launcher) watchServices(appID string, rt *app.Runtime, before []probe.P
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
+		case <-scan:
 		case <-ticker.C:
-			cur := rt.GetStatus()
-			if cur == app.StatusStopped || cur == app.StatusFailed {
-				return
-			}
-			// An update may cancel a graceful stop. Pause probing while stopping,
-			// but keep this run's monitor alive so degraded/running can recover.
-			if cur == app.StatusStopping {
-				continue
-			}
-			scanRound++
-			// 扫描新增端口，登记为 service
-			l.discoverServices(appID, rt, before, manualRoles, declaredRoles, hintedPorts, rejectedPorts, col, scanRound, readiness)
-			// 对所有 service 做健康检查，并综合出项目状态
-			l.recheckAndAggregate(appID, rt, col, checks, time.Now(), readiness)
 		}
+		cur := rt.GetStatus()
+		if cur == app.StatusStopped || cur == app.StatusFailed {
+			return
+		}
+		// An update may cancel a graceful stop. Pause probing while stopping,
+		// but keep this run's monitor alive so degraded/running can recover.
+		if cur == app.StatusStopping {
+			continue
+		}
+		scanRound++
+		// 扫描新增端口，登记为 service
+		l.discoverServices(appID, rt, before, manualRoles, declaredRoles, hintedPorts, col, scanRound, readiness)
+		// 对所有 service 做健康检查，并综合出项目状态
+		l.recheckAndAggregate(appID, rt, col, checks, time.Now(), readiness)
 	}
 }
 
@@ -70,9 +93,20 @@ func (l *Launcher) watchServices(appID string, rt *app.Runtime, before []probe.P
 //
 // Windows 原生托管以 Job 成员为准，入口退出不影响归属；日志 URL 不能扩大归属。
 // 无原生进程组的平台保留进程树及日志 URL + 启动时间窗的旧回退行为。
-func (l *Launcher) discoverServices(appID string, rt *app.Runtime, before []probe.PortListener, manualRoles map[int]string, declaredRoles map[int]probe.Role, hintedPorts map[int]bool, rejectedPorts map[int]int, col *logbus.Collector, scanRound int, readiness *startupReadiness) {
-	clear(rejectedPorts) // 仅在本轮去重；慢启动服务必须在下一轮重新探测。
-	all := probe.SnapshotListeners()
+func (l *Launcher) discoverServices(appID string, rt *app.Runtime, before []probe.PortListener, manualRoles map[int]string, declaredRoles map[int]probe.Role, hintedPorts map[int]bool, col *logbus.Collector, scanRound int, readiness *startupReadiness) {
+	if readiness != nil {
+		readiness.listeners = &runListeners{} // Unknown until both queries succeed.
+	}
+	all, snapshotErr := probe.SnapshotListenersChecked()
+	if snapshotErr != nil {
+		if runtime.GOOS == "windows" {
+			if col != nil {
+				col.Warn("[监测] 读取监听端口失败，等待下一次检查：" + snapshotErr.Error())
+			}
+			return
+		}
+		all = probe.SnapshotListeners()
+	}
 
 	// === 证据1：进程树归属 ===
 	treePIDs, authoritative, err := ownedRunProcesses(rt)
@@ -84,31 +118,22 @@ func (l *Launcher) discoverServices(appID string, rt *app.Runtime, before []prob
 	}
 	if authoritative && l.FilterServiceProcesses != nil {
 		treePIDs = l.FilterServiceProcesses(appID, treePIDs)
-	}
-	treeSet := map[int]bool{}
-	for p := range treePIDs {
-		treeSet[p] = true
-	}
-	var auxiliaryPIDs map[int]bool
-	if l.AuxiliaryServiceProcesses != nil {
-		auxiliaryPIDs = l.AuxiliaryServiceProcesses(treePIDs)
-	}
-	// Only auxiliary records expire with their listener. Required services must
-	// remain registered when they crash so health monitoring can report it.
-	l.retireAuxiliaryServices(rt.RunID, all, col)
-
-	// === 证据2：日志里出现的端口 URL（时间窗内）===
-	// 从 runState 收集的 candidateURLs 提取端口
-	logPorts := map[int]bool{}
-	candidateN := 0
-	l.mu.Lock()
-	if rs, ok := l.runs[appID]; ok {
-		candidateN = len(rs.candidateURLs)
-		for _, u := range rs.candidateURLs {
-			if port := portFromURLStr(u); port > 0 {
-				logPorts[port] = true
-			}
+		if treePIDs == nil {
+			// No current process snapshot. Keep the prior verified services
+			// until we have evidence that they really disappeared.
+			return
 		}
+	}
+	var auxiliaryPIDs, sharedPIDs map[int]bool
+	if l.ClassifyServiceProcesses != nil {
+		auxiliaryPIDs, sharedPIDs = l.ClassifyServiceProcesses(treePIDs)
+	}
+
+	// Read only this run's hints, including when a restart races a slow probe.
+	var logPorts map[int]bool
+	l.mu.Lock()
+	if rs := l.runs[appID]; rs != nil && rt.RunID == rs.runID {
+		logPorts = maps.Clone(rs.candidatePorts)
 	}
 	l.mu.Unlock()
 
@@ -123,59 +148,90 @@ func (l *Launcher) discoverServices(appID string, rt *app.Runtime, before []prob
 	shouldSummary := curStatus == app.StatusStarting || scanRound%10 == 1
 	if col != nil && shouldSummary {
 		alive := !isProcessGone(rt.RootPID)
-		col.Debug(fmt.Sprintf("[发现#%d] status=%s rootAlive=%v treePIDs=%d systemListeners=%d logURLs=%d logPorts=%v",
-			scanRound, curStatus, alive, len(treePIDs), len(all), candidateN, keysOfInt(logPorts)))
-		if curStatus == app.StatusStarting && len(treePIDs) <= 1 && candidateN == 0 && scanRound >= 2 {
+		col.Debug(fmt.Sprintf("[发现#%d] status=%s rootAlive=%v treePIDs=%d systemListeners=%d logPorts=%v",
+			scanRound, curStatus, alive, len(treePIDs), len(all), keysOfInt(logPorts)))
+		if curStatus == app.StatusStarting && len(treePIDs) <= 1 && len(logPorts) == 0 && scanRound >= 2 {
 			col.Debug(fmt.Sprintf("[发现#%d] 进程树仅 root、日志未出现 URL——可能仍在装依赖/编译，或输出未走到 ConPTY", scanRound))
 		}
 	}
 
-	registered := 0
+	round := &runListeners{verified: true, owned: map[int]bool{}, foreign: map[int]bool{}}
+	var candidates []probe.PortListener
 	for _, p := range all {
-		if rejectedPID, ok := rejectedPorts[p.Port]; ok && rejectedPID == p.PID {
+		if !probe.LocalListener(p) {
 			continue
 		}
-		// 证据1：端口属于本进程树
-		ownedByTree := treeSet[p.PID]
+		_, ownedByTree := treePIDs[p.PID]
 		// 证据2：日志提到该端口，且是启动后新出现的（时间窗约束）
 		inLog := logPorts[p.Port]
 		isNew := !beforePorts[p.Port] // 不在启动前快照里 = 启动后新出现
 		logEvidence := inLog && isNew
 		if !ownedByTree && (authoritative || !logEvidence) {
+			round.foreign[p.Port] = true
 			continue
 		}
+		// Shared proxies can serve unrelated containers. Never probe or publish
+		// their other ports based on process ancestry or guessed hints alone.
+		if sharedPIDs[p.PID] && declaredRoles[p.Port] == "" {
+			declared := readiness != nil && (readiness.urls[p.Port] != "" || logbus.PortFromURL(readiness.openURL) == p.Port)
+			if !declared && !(logEvidence && hintedPorts[p.Port]) {
+				round.foreign[p.Port] = true
+				continue
+			}
+		}
+		candidates = append(candidates, p)
+	}
+	// localhost may resolve to either address family. If one owner is foreign,
+	// neither the health checker nor the browser should try this port.
+	owned := candidates[:0]
+	for _, p := range candidates {
+		if !round.foreign[p.Port] && !round.owned[p.Port] {
+			round.owned[p.Port] = true
+			owned = append(owned, p)
+		}
+	}
+	if readiness != nil {
+		readiness.listeners = round
+	}
+	existing, err := l.retireAuxiliaryServices(rt.RunID, owned, col)
+	if err != nil {
+		return
+	}
+
+	registered := 0
+	for _, p := range owned {
+		_, ownedByTree := treePIDs[p.PID]
+		inLog := logPorts[p.Port]
+		logEvidence := inLog && !beforePorts[p.Port]
 		scope := discoveredServiceScope(readiness, p.Port, auxiliaryPIDs[p.PID], inLog || hintedPorts[p.Port] || declaredRoles[p.Port] != "" || manualRoles[p.Port] != "")
-		if l.Store.HasService(rt.RunID, p.Port) {
+		if svc := existing[p.Port]; svc != nil {
 			// A shared process snapshot can arrive after the first observation.
 			// Refresh classification for still-live ports before health aggregation.
-			if auxiliaryPIDs[p.PID] {
-				_ = l.Store.UpdateRunServiceStatusScope(rt.RunID, p.Port, scope)
+			if auxiliaryPIDs[p.PID] && svc.StatusScope != scope {
+				if err := l.Store.UpdateServiceStatusScope(svc.ID, scope); err == nil && l.Hub != nil {
+					l.Hub.BroadcastStatus(appID, rt.RunID, "", "")
+				}
 			}
 			continue
 		}
 		url := probe.JoinHostPort("localhost", p.Port)
+		var roleResponse *probe.HealthResult
 		if !isServicePort(p.Port, logEvidence, declaredRoles[p.Port], hintedPorts[p.Port], nil) {
-			root := l.probeRole(url)
+			roleResponse = l.probeRole(url)
+			root := roleResponse
 			if root != nil && root.StatusCode > 0 && !root.Reachable {
 				// API-only servers may have no root route. Require a successful
 				// health endpoint instead of treating every HTTP error as a service.
 				root = l.probeService(url)
 			}
 			if !isServicePort(p.Port, logEvidence, declaredRoles[p.Port], hintedPorts[p.Port], root) {
-				rejectedPorts[p.Port] = p.PID
 				if col != nil {
 					col.Debug(fmt.Sprintf("[发现] 跳过端口 %d pid=%d（树归属=%v 日志证据=%v 但非服务端口）", p.Port, p.PID, ownedByTree, logEvidence))
 				}
 				continue
 			}
 		}
-		// 初判角色：端口(DB 端口高置信) + 日志特征(低置信)。
-		logs, _ := l.Store.SearchLogs(rt.RunID, strconv.Itoa(p.Port), 20)
-		logHints := make([]string, 0, len(logs))
-		for _, entry := range logs {
-			logHints = append(logHints, entry.Text)
-		}
-		role, conf := probe.Classify(probe.ClassifyInput{Port: p.Port, DeclaredRole: declaredRoles[p.Port], LogHints: logHints})
+		role, conf := l.ClassifyService(rt.RunID, p.Port, declaredRoles[p.Port], roleResponse)
 		roleStr := string(role)
 		roleSource := store.RoleSourceAuto
 		// 还原用户上次手动标注的角色（按端口匹配，重启后保留）。
@@ -202,8 +258,16 @@ func (l *Launcher) discoverServices(appID string, rt *app.Runtime, before []prob
 			RoleSource:  roleSource,
 			StatusScope: scope,
 		}
-		_ = l.Store.UpsertService(svc)
-		_ = l.Store.InsertPort(rt.RunID, p.Port, "tcp")
+		saved, err := l.Store.RecordDiscoveredService(svc)
+		if err != nil {
+			if col != nil {
+				col.Warn(fmt.Sprintf("[发现] 保存服务 %d 失败：%v", p.Port, err))
+			}
+			continue
+		}
+		if !saved {
+			return
+		}
 		registered++
 		if col != nil {
 			col.Info(fmt.Sprintf("[发现] 登记服务 port=%d url=%s role=%s source=%s evidence=%s pid=%d scope=%s",
@@ -212,13 +276,9 @@ func (l *Launcher) discoverServices(appID string, rt *app.Runtime, before []prob
 		if l.Hub != nil {
 			l.Hub.BroadcastURL(appID, url, []int{p.Port})
 		}
-		a, _ := l.Store.GetApp(appID)
-		if a != nil && a.LastURL == "" && svc.StatusScope != "auxiliary" {
-			_ = l.Store.TouchAppRuntime(appID, "", url, "")
-		}
 		// 异步用 HTTP 响应头升级 role（仅当当前置信度不足 High，即非 DB 端口/非 manual）。
-		if conf < probe.ConfHigh {
-			go l.refineRoleWithProbe(appID, svc.ID, rt.RunID, url)
+		if roleResponse == nil && conf < probe.ConfHigh {
+			go l.refineRoleWithProbe(rt, svc.ID, p.Port, url)
 		}
 	}
 	if col != nil && registered > 0 {
@@ -251,32 +311,59 @@ func discoveredServiceScope(readiness *startupReadiness, port int, internalWorke
 	return "required"
 }
 
-func (l *Launcher) retireAuxiliaryServices(runID string, listeners []probe.PortListener, col *logbus.Collector) {
+func (l *Launcher) retireAuxiliaryServices(runID string, listeners []probe.PortListener, col *logbus.Collector) (map[int]*store.AppService, error) {
 	listening := map[int]bool{}
 	for _, p := range listeners {
 		listening[p.Port] = true
 	}
 	services, err := l.Store.ListServicesByRun(runID)
 	if err != nil {
-		return
+		return nil, err
 	}
+	existing := make(map[int]*store.AppService, len(services))
 	for _, svc := range services {
+		existing[svc.Port] = svc
 		if svc.StatusScope == "auxiliary" && !listening[svc.Port] {
 			if err := l.Store.DeleteAuxiliaryService(svc.ID); err == nil && col != nil {
 				col.Info(fmt.Sprintf("[发现] 辅助端口 %d 已关闭，移出当前服务列表", svc.Port))
 			}
 		}
 	}
+	return existing, nil
 }
 
 const (
-	healthyCheckInterval   = 15 * time.Second
-	healthRetryInterval    = 3 * time.Second
-	healthFailureThreshold = 2
+	healthyCheckInterval    = 15 * time.Second
+	healthRetryInterval     = 3 * time.Second
+	healthFailureThreshold  = 2
+	startupFailureThreshold = 5
 )
+
+// Only this round's positively attributed listeners may be probed.
+type runListeners struct {
+	verified       bool
+	owned, foreign map[int]bool
+}
+
+func (r *startupReadiness) listenerFailure(port int) string {
+	if r == nil || r.listeners == nil {
+		return ""
+	}
+	if !r.listeners.verified {
+		return "owner_unverified"
+	}
+	if r.listeners.foreign[port] {
+		return "owner_changed"
+	}
+	if !r.listeners.owned[port] {
+		return "listener_missing"
+	}
+	return ""
+}
 
 // serviceHealthCheck 的重试计数和时间只属于一次运行，不跨重启或项目共享。
 type serviceHealthCheck struct {
-	nextCheck time.Time
-	failures  int
+	nextCheck    time.Time
+	failures     int
+	lostListener bool
 }

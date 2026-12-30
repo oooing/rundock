@@ -92,7 +92,7 @@ func (s *Service) StartLocalBuild(ctx context.Context, appID string, req LocalBu
 		s.release(cfg.RepoRoot)
 		return nil, &Error{Code: "local_build_config_invalid", Message: "已保存的构建配置无法读取"}
 	}
-	configHash, err := localSourceHash(ctx, manifest)
+	configHash, _, err := sourceDigest(ctx, manifest, nil)
 	if err != nil {
 		s.release(cfg.RepoRoot)
 		return nil, err
@@ -114,21 +114,15 @@ func (s *Service) StartLocalBuild(ctx context.Context, appID string, req LocalBu
 	if len(plan.ReleaseVersions) > 0 {
 		run.TargetVersion = plan.ReleaseVersions[0].TargetVersion
 	}
+	buildCtx, done := s.runContext(run.ID)
 	if err := s.store.CreateReleaseRun(run); err != nil {
+		done()
 		s.release(cfg.RepoRoot)
 		if previous, lookupErr := s.previousLocalBuild(appID, req, fingerprint); lookupErr != nil || previous != nil {
 			return previous, lookupErr
 		}
 		return nil, err
 	}
-	if err := s.store.CreateReleaseTargetRuns(run.ID, run.SelectedTargets); err != nil {
-		s.release(cfg.RepoRoot)
-		_ = s.store.UpdateReleaseRun(run.ID, "failed", "local_freezing", "", "local_build_state_failed", "无法保存构建目标记录", true)
-		return nil, err
-	}
-	// Register cancellation before publishing the accepted response or launching
-	// the goroutine. A fast cancel cannot miss a build that has not started yet.
-	buildCtx, done := s.runContext(run.ID)
 	s.log(run.ID, "event", "纯本机构建：使用当前源码和版本，不提交、不创建 Tag、不上传")
 	workerRun := *run // HTTP response and asynchronous execution never share mutable fields.
 	go s.executeLocalBuild(buildCtx, done, &workerRun, plan, configHash)

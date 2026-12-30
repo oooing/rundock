@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/launcher-sidecar/internal/adapter"
 	"github.com/launcher-sidecar/internal/delivery"
@@ -38,6 +39,7 @@ func TestDeliveryAPIE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := New(st, nil, adapter.NewRegistry())
+	defer server.Shutdown()
 	httpServer := httptest.NewServer(server.Router())
 	defer httpServer.Close()
 	var version atomic.Value
@@ -111,10 +113,24 @@ func TestDeliveryAPIE2E(t *testing.T) {
 	if err = st.UpdateReleaseRun(run.ID, "running", "delivery_publish", run.CommitSHA, "", "", false); err != nil {
 		t.Fatal(err)
 	}
-	request("POST", "/cancel", 200)
+	// This row has no live worker in this instance. Reporting a successful
+	// cancellation would mislead the user and cannot stop another instance.
+	before, err := st.ReleaseLogs(run.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected := request("POST", "/cancel", 409)
+	var failure struct{ Code string }
+	if json.Unmarshal(rejected, &failure) != nil || failure.Code != "release_in_progress" {
+		t.Fatal(string(rejected))
+	}
+	current, err := st.GetReleaseRun(run.ID)
+	if err != nil || current == nil || current.Status != "running" {
+		t.Fatal(current, err)
+	}
 	logs, e := st.ReleaseLogs(run.ID, 0, 100)
-	if e != nil || len(logs) == 0 {
-		t.Fatalf("cancellation did not record feedback: %v", e)
+	if e != nil || len(logs) != len(before) {
+		t.Fatalf("false cancellation feedback: %v", e)
 	}
 	batches, e := engine.Load(run.ID)
 	if e != nil || len(batches) != 1 {
@@ -123,11 +139,117 @@ func TestDeliveryAPIE2E(t *testing.T) {
 	if e = engine.Verify(context.Background(), batches[0]); e != nil {
 		t.Fatal(e)
 	}
-	checks = append(checks, "cancel requested through HTTP retains verified artifact batch")
+	checks = append(checks, "foreign worker cancellation refused; verified artifact batch intact")
+	// Recovery may mark an abandoned run interrupted once it owns the lock.
+	if err = server.Publisher.RecoverReleases(); err != nil {
+		t.Fatal(err)
+	}
+	if current, err = st.GetReleaseRun(run.ID); err != nil || current.Status != "failed" || current.ErrorCode != "release_interrupted" {
+		t.Fatal(current, err)
+	}
+	if err = engine.Verify(context.Background(), batches[0]); err != nil {
+		t.Fatal(err)
+	}
+	checks = append(checks, "interrupted run recovered without losing saved artifacts")
 	raw, _ := json.MarshalIndent(map[string]any{"passed": true, "boundary": "real HTTP, HTTPS, SQLite and artifact vault; publication seeded", "checks": checks}, "", "  ")
 	if dir := os.Getenv("RUNDOCK_DELIVERY_EVIDENCE"); dir != "" {
 		if e = os.WriteFile(filepath.Join(dir, "delivery-api-e2e.json"), raw, 0600); e != nil {
 			t.Fatal(e)
 		}
 	}
+}
+
+func TestCancelOwnedBuildThroughHTTP(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root := t.TempDir()
+	if err = db.CreateApp(&store.App{ID: "abort", Name: "Abort", Cwd: root, EntryScript: "fixture", LastStatus: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(filepath.Join(root, ".launcher"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `{"schemaVersion":1,"versionGroups":[{"id":"web","name":"Web","currentVersion":"1.2.3","versionFiles":[]}],
+ "targets":[{"id":"web","name":"Web","enabled":true,"kind":"web","workingDir":".","versionGroup":"web","runner":{"type":"local"},"steps":{"build":"node wait.cjs"},"artifacts":["out/**"]}]}`
+	if err = os.WriteFile(filepath.Join(root, ".launcher", "release.yaml"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "wait.cjs"), []byte("setTimeout(()=>{},30000)"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := New(db, nil, adapter.NewRegistry())
+	defer server.Shutdown()
+	httpServer := httptest.NewServer(server.Router())
+	defer httpServer.Close()
+	pf, err := server.Publisher.PrepareLocalBuild(context.Background(), "abort")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := publisher.LocalBuildRequest{RequestID: "cancel-task", ConfigFingerprint: pf.ConfigFingerprint, TargetIDs: []string{"web"}}
+	r, err := server.Publisher.StartLocalBuild(context.Background(), "abort", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Publisher.Cancel(r.ID)
+	waitFor := func(done func(*store.ReleaseRun) bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			row, e := db.GetReleaseRun(r.ID)
+			if e != nil || row == nil {
+				t.Fatal(e)
+			}
+			if done(row) {
+				return
+			}
+			if row.Status != "queued" && row.Status != "running" {
+				t.Fatalf("unexpected state %s (%s) %s", row.Status, row.ErrorCode, row.ErrorMessage)
+			}
+		}
+		t.Fatal("timed out waiting for build status")
+	}
+	waitFor(func(row *store.ReleaseRun) bool { return row.Stage == "local_build" && row.Status == "running" })
+	// A replay must refer to exactly the same worker.
+	again, err := server.Publisher.StartLocalBuild(context.Background(), "abort", req)
+	if err != nil || again.ID != r.ID {
+		t.Fatal(again, err)
+	}
+	resp, err := http.Post(httpServer.URL+"/api/local-builds/"+r.ID+"/cancel", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatal(resp.StatusCode)
+	}
+	waitFor(func(row *store.ReleaseRun) bool {
+		return row.Status == "cancelled" && row.ErrorCode == "local_build_cancelled"
+	})
+	targets, err := db.ReleaseTargetRuns(r.ID)
+	if err != nil || len(targets) != 1 || targets[0].Status != "cancelled" || targets[0].ErrorCode != "local_build_cancelled" {
+		t.Fatalf("parent and target diverged: %v %v", targets, err)
+	}
+	// The final state is visible just before the worker releases its reservation.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		release, busy := server.Publisher.BeginRestart()
+		if busy == nil {
+			release()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker held repository after cancellation: %v", busy)
+		}
+	}
+	logs, err := db.ReleaseLogs(r.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range logs {
+		if strings.Contains(l.Text, "正在取消本地构建") {
+			return
+		}
+	}
+	t.Fatal("cancellation did not record feedback")
 }

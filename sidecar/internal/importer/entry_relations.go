@@ -3,19 +3,20 @@ package importer
 import (
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/entry"
 )
 
 // Include the directory: identical wrappers can start different projects when
 // their relative paths or %~dp0 differ. This is a hint, never automatic merging.
 func EntryFingerprint(path string) string {
-	if !supportedScript(path) {
+	if !entry.IsScript(path) {
 		return ""
 	}
-	body := boundedEntryText(path)
+	body, _ := entry.ReadScript(path)
 	if strings.TrimSpace(body) == "" {
 		return ""
 	}
@@ -27,21 +28,17 @@ func EntryFingerprint(path string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.ToLower(dir)+"\n"+strings.ToLower(filepath.Ext(path))+"\n"+body)))
 }
 
-func boundedEntryText(path string) string {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1024*1024 {
-		return ""
-	}
-	return readTextBestEffort(path)
-}
-
 var batchCD = regexp.MustCompile(`(?im)^\s*@?cd\s+(?:/d\s+)?"?([^"\r\n]+)"?\s*$`)
 var batchNode = regexp.MustCompile(`(?im)^\s*@?(?:call\s+)?node(?:\.exe)?\s+(?:"([^"]+)"|([^\s"&|]+))`)
 
 // Only resolve an explicit local Node file from simple CMD wrappers. Complex
 // shell expressions remain user-configured; no script is evaluated.
 func EntryLaunchTarget(script string) string {
-	text := boundedEntryText(script)
+	text, _ := entry.ReadText(script)
+	return EntryLaunchTargetIn(script, text)
+}
+
+func EntryLaunchTargetIn(script, text string) string {
 	match := batchNode.FindStringSubmatch(text)
 	if match == nil {
 		return ""

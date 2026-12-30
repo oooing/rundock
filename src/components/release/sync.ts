@@ -31,7 +31,7 @@ export function installSync(ctx: ReleaseContext) {
             ? tr('在本机打包，保持版本，不提交代码、不上传。')
             : tr('升级版本并在本机保存提交和 Tag，不上传。');
         if (!ctx.syncRepository.value) return tr('未检测到 GitHub 远端，请在设置中配置，或选择本机操作。');
-        if (ctx.syncDeliveryMissing.value) return tr('此构建端尚未配置 GitHub 交付，请在设置中补齐，或选择“仅本地打包”。');
+        if (ctx.syncDeliveryMissing.value) return tr('可以预览和验证。正式发布前，请在设置中配置 GitHub 交付。');
         if (ctx.releaseIntent.value === 'formal' && ctx.buildMode.value === 'local'
             && ctx.chosenTargets.value.some(({ target }) => target.delivery?.deployment))
             return ctx.chosenTargets.value.some(({ target }) => target.delivery?.deployment?.strategy === 'server-pull')

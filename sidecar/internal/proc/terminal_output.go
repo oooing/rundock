@@ -1,9 +1,86 @@
 package proc
 
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+// Split one terminal read at a time. A CR redraws a progress line, unless
+// followed by LF (possibly in the next read). Don't rescan partial lines.
+const maxLineBytes = 64 * 1024
+
+type lineBuffer struct {
+	buf     []byte
+	cr      bool
+	batch   []string
+	onLines func([]string)
+}
+
+func newLineBuffer(onLine func(string)) *lineBuffer {
+	if onLine == nil {
+		return nil
+	}
+	return &lineBuffer{onLines: func(lines []string) {
+		for _, line := range lines {
+			onLine(line)
+		}
+	}}
+}
+
+func (lb *lineBuffer) feed(b []byte) {
+	for _, c := range b {
+		switch c {
+		case '\r':
+			lb.cr = true
+		case '\n':
+			lb.emit()
+			lb.cr = false
+		default:
+			if lb.cr {
+				lb.buf = lb.buf[:0]
+				lb.cr = false
+			}
+			// Keep a UTF-8 sequence together when splitting oversized lines.
+			if len(lb.buf) >= maxLineBytes && (utf8.RuneStart(c) || len(lb.buf) >= maxLineBytes+utf8.UTFMax) {
+				lb.emit()
+			}
+			lb.buf = append(lb.buf, c)
+		}
+	}
+	lb.flush()
+}
+
+func (lb *lineBuffer) finish() {
+	lb.emit()
+	lb.flush()
+}
+
+func (lb *lineBuffer) emit() {
+	line := stripANSI(string(lb.buf))
+	lb.buf = lb.buf[:0]
+	if line != "" {
+		lb.batch = append(lb.batch, line)
+		if len(lb.batch) >= 128 {
+			lb.flush()
+		}
+	}
+}
+
+func (lb *lineBuffer) flush() {
+	if len(lb.batch) != 0 {
+		lb.onLines(lb.batch)
+		clear(lb.batch)
+		lb.batch = lb.batch[:0]
+	}
+}
+
 // stripANSI converts terminal output to plain log text. Cursor movement is a
 // text boundary, not just decoration: removing it must not glue a URL to the
 // right-aligned clock. SGR color changes, however, must not split a URL.
 func stripANSI(s string) string {
+	if !strings.ContainsRune(s, 0x1b) {
+		return s
+	}
 	out := make([]byte, 0, len(s))
 	separator := func() {
 		if len(out) > 0 {

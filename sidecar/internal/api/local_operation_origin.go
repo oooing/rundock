@@ -6,48 +6,61 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 )
 
-func strictLoopbackOrigin(value string) bool {
-	u, err := url.Parse(value)
-	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Port() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+// Never take a trusted port from the Host header or a request parameter.
+func (s *Server) trustedOrigin(r *http.Request) bool {
+	if len(r.Header.Values("Origin")) > 1 {
 		return false
 	}
-	port, err := strconv.Atoi(u.Port())
-	if err != nil || port < 1 || port > 65535 {
+	origin := r.Header.Get("Origin")
+	switch origin {
+	case "":
+		return r.Header.Get("Sec-Fetch-Site") == "" // Native desktop and CLI requests.
+	case "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost":
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || origin != u.Scheme+"://"+u.Host || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 	switch u.Hostname() {
 	case "localhost", "127.0.0.1", "::1":
+	default:
+		return false
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 || u.Port() != strconv.Itoa(port) {
+		return false
+	}
+	if origin == os.Getenv("LAUNCHER_UI_ORIGIN") {
 		return true
 	}
-	return false
+	return u.Scheme == "http" && (port == 17656 || port == 1420 || port == 1421 || port == s.portBackendPort)
 }
 
-// Local commands and local files require both a loopback peer and an exact
-// trusted UI origin. Legacy global CORS grants no authority, and this guard
-// never extends that allowlist from request parameters or the Host header.
+// Direct navigation and embedded project logos can lack an Origin header.
+// These reads receive no CORS grant and cannot authorize local operations.
+func isPassiveRead(r *http.Request) bool {
+	if len(r.Header.Values("Origin")) != 0 || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		return false
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return true
+	}
+	return strings.HasPrefix(r.URL.Path, "/api/apps/") && strings.HasSuffix(r.URL.Path, "/icon")
+}
+
+// Local commands and local files additionally require a loopback peer.
 func (s *Server) allowLocalOperation(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	ip := net.ParseIP(host)
-	origin := r.Header.Get("Origin")
-	allowed := err == nil && ip != nil && ip.IsLoopback()
-	if allowed {
-		switch origin {
-		case "":
-			allowed = r.Header.Get("Sec-Fetch-Site") == "" // Native/CLI callers, not opaque browser origins.
-		case "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost":
-		case "http://127.0.0.1:17656", "http://localhost:17656", "http://[::1]:17656", "http://127.0.0.1:1421", "http://localhost:1421", "http://127.0.0.1:1420", "http://localhost:1420":
-		default:
-			configured := os.Getenv("LAUNCHER_UI_ORIGIN")
-			u, _ := url.Parse(origin)
-			allowed = (strictLoopbackOrigin(origin) && u.Scheme == "http" && s.portBackendPort > 0 && u.Port() == strconv.Itoa(s.portBackendPort)) || (strictLoopbackOrigin(configured) && origin == configured)
-		}
+	if err == nil && net.ParseIP(host).IsLoopback() && s.trustedOrigin(r) {
+		return true
 	}
-	if !allowed {
-		w.Header().Del("Access-Control-Allow-Origin")
-		writeError(w, http.StatusForbidden, "只允许从 RunDock 本机界面执行此操作")
-	}
-	return allowed
+	w.Header().Del("Access-Control-Allow-Origin")
+	writeError(w, http.StatusForbidden, "只允许从 RunDock 本机界面执行此操作")
+	return false
 }

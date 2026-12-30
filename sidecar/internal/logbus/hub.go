@@ -3,7 +3,6 @@ package logbus
 import (
 	"encoding/json"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/launcher-sidecar/internal/store"
@@ -37,55 +36,35 @@ type WSMessage struct {
 	Services []*store.AppService `json:"services,omitempty"` // 多服务列表
 }
 
-// Client 一个 WebSocket 订阅者。Write 由 WS handler 注入。
-type Client struct {
-	id     int64
-	send   chan []byte
-	closed atomic.Bool
-}
-
-func (c *Client) Send(b []byte) {
-	if c.closed.Load() {
-		return
-	}
-	select {
-	case c.send <- b:
-	default:
-		// 队列满（前端慢/断开）则丢弃，避免阻塞广播。前端可从历史日志补全。
-	}
-}
-
-func (c *Client) Receive() <-chan []byte { return c.send }
-
-func (c *Client) Close() {
-	if c.closed.CompareAndSwap(false, true) {
-		close(c.send)
-	}
-}
-
-// Hub 维护所有 WebSocket 客户端，向它们广播消息。
+// Hub 串行化注册、非阻塞投递和关闭。订阅者只能读，只有 Hub 能关闭队列。
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[int64]*Client
-	nextID  int64
+	mu      sync.Mutex
+	clients map[chan []byte]func(WSMessage) bool
 }
 
 func NewHub() *Hub {
-	return &Hub{clients: map[int64]*Client{}}
+	return &Hub{clients: make(map[chan []byte]func(WSMessage) bool)}
 }
 
-// Register 注册一个客户端，返回该客户端与卸载函数。
-func (h *Hub) Register() (*Client, func()) {
-	id := atomic.AddInt64(&h.nextID, 1)
-	c := &Client{id: id, send: make(chan []byte, 256)}
+func (h *Hub) Register() (<-chan []byte, func()) { return h.Subscribe(nil) }
+
+// Subscribe filters before serialization. Callbacks must be pure, without I/O.
+func (h *Hub) Subscribe(accept func(WSMessage) bool) (<-chan []byte, func()) {
+	queue := make(chan []byte, 256)
 	h.mu.Lock()
-	h.clients[id] = c
+	h.clients[queue] = accept
 	h.mu.Unlock()
-	return c, func() {
+	return queue, func() {
 		h.mu.Lock()
-		delete(h.clients, id)
+		h.removeLocked(queue)
 		h.mu.Unlock()
-		c.Close()
+	}
+}
+
+func (h *Hub) removeLocked(queue chan []byte) {
+	if _, exists := h.clients[queue]; exists {
+		delete(h.clients, queue)
+		close(queue)
 	}
 }
 
@@ -94,13 +73,7 @@ func (h *Hub) BroadcastLog(appID string, entry *store.LogEntry) {
 	if entry == nil {
 		return
 	}
-	// 拷贝一份，避免调用方后续改动影响已入队消息。
-	e := *entry
-	msg := WSMessage{
-		Type: WSLog, Time: nowRFC3339(), App: appID, Run: e.AppRunID,
-		Log: &e,
-	}
-	h.send(msg)
+	h.send(WSMessage{Type: WSLog, Time: nowRFC3339(), App: appID, Run: entry.AppRunID, Log: entry})
 }
 
 // BroadcastEvent 广播一条结构化事件。
@@ -132,18 +105,29 @@ func (h *Hub) BroadcastServices(appID, runID string, services []*store.AppServic
 
 // send 把消息序列化后推给所有客户端。
 func (h *Hub) send(msg WSMessage) {
-	b, err := json.Marshal(msg)
-	if err != nil {
-		return
-	}
-	h.mu.RLock()
-	clients := make([]*Client, 0, len(h.clients))
-	for _, c := range h.clients {
-		clients = append(clients, c)
-	}
-	h.mu.RUnlock()
-	for _, c := range clients {
-		c.Send(b)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var b []byte
+	for queue, accept := range h.clients {
+		if accept != nil && !accept(msg) {
+			continue
+		}
+		if b == nil {
+			var err error
+			b, err = json.Marshal(msg)
+			if err != nil {
+				return
+			}
+		}
+		select {
+		case queue <- b:
+		default:
+			// Filtered clients resync from the DB on hello. Legacy subscribers
+			// continue to receive best-effort logs, with priority for status.
+			if msg.Type != WSLog || accept != nil {
+				h.removeLocked(queue)
+			}
+		}
 	}
 }
 

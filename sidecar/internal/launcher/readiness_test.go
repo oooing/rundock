@@ -103,6 +103,54 @@ func TestReadinessWaitsWithoutTimeLimitAndStillDetectsRuntimeFailures(t *testing
 	tick(3635, app.StatusRunning)
 }
 
+func TestSharedProxyOnlyRegistersDeclaredPortAndRecoversFromPersistent503(t *testing.T) {
+	var ready atomic.Bool
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer gateway.Close()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unrelated container was probed")
+	}))
+	defer other.Close()
+	l, rt := healthTestLauncher(t)
+	rt.RootPID = os.Getpid()
+	l.ClassifyServiceProcesses = func(map[int]uint64) (map[int]bool, map[int]bool) {
+		return nil, map[int]bool{os.Getpid(): true}
+	}
+	port := gateway.Listener.Addr().(*net.TCPAddr).Port
+	r := &startupReadiness{urls: map[int]string{port: gateway.URL}}
+	hints := map[int]bool{port: true, other.Listener.Addr().(*net.TCPAddr).Port: true}
+	l.discoverServices(rt.AppID, rt, nil, map[int]string{port: "backend"}, nil, hints, nil, 1, r)
+	services, err := l.Store.ListServicesByRun(rt.RunID)
+	if err != nil || len(services) != 1 || services[0].Port != port {
+		t.Fatalf("unexpected proxy services: %+v, %v", services, err)
+	}
+	checks := map[string]*serviceHealthCheck{}
+	now := time.Now()
+	tick := func(want string) {
+		t.Helper()
+		l.recheckAndAggregate(rt.AppID, rt, nil, checks, now, r)
+		if rt.GetStatus() != want {
+			t.Fatalf("got %s, want %s", rt.GetStatus(), want)
+		}
+	}
+	for i := 1; i < startupFailureThreshold; i++ {
+		tick(app.StatusStarting)
+		tick(app.StatusStarting) // skipped probes are not failures
+		now = now.Add(5 * time.Second)
+	}
+	tick(app.StatusDegraded)
+	if svc := healthTestSnapshot(t, l, rt, services[0].ID); svc.HealthReason != "http_status:503" {
+		t.Fatalf("missing failure reason: %+v", svc)
+	}
+	ready.Store(true)
+	now = now.Add(5 * time.Second)
+	tick(app.StatusRunning)
+}
+
 func TestReadinessDoesNotOverrideStoppedOrFailedRuns(t *testing.T) {
 	for _, status := range []string{app.StatusStopping, app.StatusStopped, app.StatusFailed} {
 		t.Run(status, func(t *testing.T) {

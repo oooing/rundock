@@ -19,8 +19,13 @@ test('failed card has a direct icon button for this project log, outside collaps
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: {
     async writeText(value) { copiedPaths.push(value) },
   } } })
-  globalThis.document = { addEventListener() {}, removeEventListener() {} }
-  globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  const listeners = new Set()
+  let scrollListener
+  globalThis.document = {
+    addEventListener(name, fn) { listeners.add(fn); if (name === 'scroll') scrollListener = fn },
+    removeEventListener(name, fn) { listeners.delete(fn) },
+  }
+  globalThis.window = { ...globalThis.document, innerHeight: 800 }
   const calls = [], opened = []
   const read = path => readFileSync(new URL('../../' + path, import.meta.url), 'utf8')
   const common = {
@@ -37,12 +42,16 @@ test('failed card has a direct icon button for this project log, outside collaps
   }).default
   const quickLinks = compile(read('src/stores/quickLinks.ts'), common)
   const external = []
+  const releases = []
   const { descriptor } = parse(read('src/components/AppCard.vue'))
   const component = compile(compileScript(descriptor, { id: 'app-card-test', inlineTemplate: true }).content, {
     ...common, '@/components/UiIcon.vue': icon,
     '@/stores/quickLinks': quickLinks,
+    './QuickLinksDialog.vue': { default: { render: () => null } },
     '@/api/base': { getBaseURL: () => 'http://127.0.0.1:17655' },
     './ProjectLogo.vue': { default: { props: ['src'], setup: props => () => vue.h('span', { class: 'project-logo', 'data-src': props.src }) } },
+    '@/composables/useCardEditor': compile(read('src/composables/useCardEditor.ts'), common),
+    '@/composables/useCardMenus': compile(read('src/composables/useCardMenus.ts'), common),
     '@/composables/useAppStartup': compile(read('src/composables/useAppStartup.ts'), common),
     './AppStartupNotice.vue': { default: noticeComponent },
     './PortResolutionDialog.vue': { default: { setup: () => () => null } },
@@ -63,8 +72,10 @@ test('failed card has a direct icon button for this project log, outside collaps
   })
   const fixture = vue.reactive({ id: 'failed-project', name: 'Fixture', status: 'failed',
     cardColor: '', entryScript: 'C:\\fixture\\start.bat', services: [], portHints: [3000,8000], lastUrl: 'http://localhost:3000' })
-  const app = renderer.createApp(component, { app: fixture,
+  const gitSummary = vue.reactive({ repoUrl: '', repoLabel: 'GitHub 仓库' })
+  const app = renderer.createApp(component, { app: fixture, gitSummary,
     onOpenExternal: url => external.push(url),
+    onRelease: id => releases.push(id),
     groups: [], onLog: id => calls.push(id), onOpenUrl: (id, url) => opened.push({ id, url }), onOpenDir: id => openedFolders.push(id) })
   try {
     const root=node('root');app.mount(root)
@@ -77,12 +88,39 @@ test('failed card has a direct icon button for this project log, outside collaps
     assert.ok(all(direct).some(el=>el.text==='查看失败日志'))
     direct.props.onClick()
     assert.deepEqual(calls,['failed-project'])
-    assert.ok(nodes.some(el=>el.type==='button'&&el.props['aria-label']==='查看日志'), 'regular log icon remains available')
     assert.ok(nodes.some(el=>el.text==='启动脚本'))
     assert.ok(!nodes.some(el => el.props.class === 'group-row'), 'group is managed only in the more menu')
     const cardBody = nodes.find(el => el.props.class === 'meta')
     assert.ok(!all(cardBody).some(el => el.text === fixture.entryScript), 'startup path is not shown in the card body')
     const menu = nodes.find(el => el.props.class === 'manage-menu')
+    assert.equal(listeners.size, 0, 'closed cards do not listen to global events')
+    const manage = nodes.find(el => el.props.class === 'manage')
+    let focusRestored = false
+    manage.children.find(child => child.type === 'summary').focus = () => { focusRestored = true }
+    Object.assign(manage, {
+      open: true, closest: () => null, getBoundingClientRect: () => ({top: 450, bottom: 480}),
+      classList: { toggle() {} }, style: { setProperty() {} },
+    })
+    manage.props.onToggle()
+    assert.equal(listeners.size, 3)
+    const viewport = { getBoundingClientRect: () => ({top: 75, bottom: 800}) }
+    manage.closest = () => viewport
+    manage.querySelector = () => menu
+    menu.getBoundingClientRect = () => ({top: 90, bottom: 440})
+    scrollListener({target: viewport})
+    assert.equal(manage.open, true, 'native focus scroll inside the viewport must not swallow a click')
+    menu.getBoundingClientRect = () => ({top: 35, bottom: 385})
+    scrollListener({target: viewport})
+    assert.equal(manage.open, false, 'dismiss a clipped menu')
+    assert.equal(listeners.size, 0)
+    manage.open = true
+    manage.props.onToggle()
+    const menuLog = () => all(root).find(el => el.parent?.props.class === 'manage-menu' && el.type === 'button' && all(el).some(child => child.text === '查看日志'))
+    assert.ok(menuLog(), 'regular log action belongs in the more menu')
+    menuLog().props.onClick()
+    assert.equal(focusRestored, true)
+    assert.equal(listeners.size, 0, 'choosing a menu action detaches its listeners')
+    assert.equal(calls.pop(), fixture.id)
     const copyPath = all(menu).find(el => el.props['aria-label'] === '复制路径')
     assert.equal(copyPath.type, 'button')
     assert.equal(copyPath.text, fixture.entryScript, 'the path value itself is clickable')
@@ -99,6 +137,13 @@ test('failed card has a direct icon button for this project log, outside collaps
     assert.equal(copiedPaths.at(-1), fixture.entryScript, 'the more menu still copies the script path separately')
     const utilityActions = all(root).find(el => el.props.class === 'utility-actions')
     assert.equal(utilityActions.children.find(el => el.type === 'button'), folderOpen(), 'folder is the first footer icon')
+    const toolbarButtons = utilityActions.children.filter(el => el.type === 'button')
+    const releaseButton = toolbarButtons.find(el => el.props['aria-label'] === '发布')
+    assert.ok(all(releaseButton).some(el => el.props['data-icon'] === 'upload'))
+    assert.ok(!all(releaseButton).some(el => el.text === '发布'), 'release stays icon-only')
+    releaseButton.props.onClick()
+    assert.deepEqual(releases, [fixture.id])
+    assert.ok(!toolbarButtons.flatMap(all).some(el => el.props['data-icon'] === 'log'), 'no standalone footer log button')
     assert.equal(all(utilityActions).filter(el => el.props['data-icon'] === 'folder').length, 1, 'one folder icon only')
     assert.ok(all(menu).includes(folderCopy()), 'folder path copying is kept in the more menu')
     fixture.cwd = ''
@@ -111,7 +156,7 @@ test('failed card has a direct icon button for this project log, outside collaps
     await vue.nextTick()
     assert.equal(nodes.filter(el=>el.props.class==='svc-row').length,0, 'configured hints are not discovered services')
     assert.ok(!nodes.some(el => el.type === 'a' && el.props.href === fixture.lastUrl), 'failed card must not expose a stale URL')
-    assert.equal(nodes.find(el => el.type === 'button' && el.props['aria-label'] === '打开 URL').props.disabled, true)
+    assert.ok(!nodes.some(el => el.props['aria-label'] === '打开 URL'))
     assert.ok(!nodes.some(el=>el.text==='可以重新启动'), 'free port must not make a failed start look successful')
     const statusNode = () => all(root).find(el => String(el.props.class).split(' ').includes('project-status'))
     assert.equal(statusNode().parent.props.class, 'head', 'status belongs beside the project title')
@@ -149,15 +194,15 @@ test('failed card has a direct icon button for this project log, outside collaps
       const current = all(root)
       assert.doesNotMatch(current.map(el => el.text).join(' '), /博客首页|管理后台|添加访问入口|编辑访问入口/)
       assert.ok(!current.some(el => el.type === 'a'), 'saved links and lastUrl are not live page evidence')
-      assert.equal(current.find(el => el.props['aria-label'] === '打开 URL').props.disabled, true)
+      assert.ok(!current.some(el => el.props['aria-label'] === '打开 URL'), status + ' has no separate open-page button')
       assert.deepEqual(JSON.parse(JSON.stringify(fixture.accessLinks)), savedLinks, 'hiding must preserve saved links')
     }
     fixture.services = [{ ...service(9100), webState: 'available', webUrl: 'http://localhost:9100/' }]
     await vue.nextTick()
-    assert.ok(all(root).some(el => el.type === 'a' && el.props.href === 'http://localhost:9100/'))
-    const open = all(root).find(el => el.props['aria-label'] === '打开 URL')
-    assert.equal(open.props.disabled, false)
-    open.props.onClick()
+    const serviceLinks = all(root).filter(el => el.type === 'a' && el.props.href === 'http://localhost:9100/')
+    assert.equal(serviceLinks.length, 1)
+    assert.ok(!all(utilityActions).some(el => el.props['data-icon'] === 'external-link'), 'no duplicate footer shortcut')
+    serviceLinks[0].props.onClick({ preventDefault() {} })
     assert.deepEqual(opened, [{ id: fixture.id, url: 'http://localhost:9100/' }], 'open the verified page instead of the saved shortcut')
     const link = { id: 'saved', name: '生产服', url: 'https://example.org:8443/code/ui/' }
     common['@/api/http'].api.getSettings = async () => ({
@@ -166,16 +211,32 @@ test('failed card has a direct icon button for this project log, outside collaps
     common['@/api/http'].api.setSettings = async () => {}
     await quickLinks.loadQuickLinks([fixture])
     await vue.nextTick()
-    const shortcut = all(root).find(el => el.props.class === 'active-link')
-    assert.equal(shortcut.props['aria-label'], '打开外链「生产服」')
+    const shortcut = all(utilityActions).find(el => el.props.class === 'active-link')
+    assert.equal(shortcut.props['aria-label'], '打开链接「生产服」')
+    assert.ok(all(shortcut).some(el => el.props['data-icon'] === 'globe'))
     assert.ok(all(shortcut).some(el => el.props.class === 'active-link-label' && el.text === link.name))
     shortcut.props.onClick({ stopPropagation() {} })
     assert.deepEqual(external, [link.url])
     assert.equal(opened.length, 1, 'custom links are separate from local services')
+    gitSummary.repoUrl = 'https://github.com/example/project'
+    await quickLinks.saveQuickLinks(fixture, current => [
+      ...current,
+      { id: 'admin', name: '管理后台', url: 'https://example.org/admin' },
+      { id: 'test', name: '测试服', url: 'https://example.org/test', icon: 'server' },
+    ])
+    await vue.nextTick()
+    const linkOrder = ['生产服', '管理后台', '测试服', 'GitHub 仓库'].map(name => '打开链接「' + name + '」')
+    const footerLinks = all(utilityActions).filter(el => el.props.class === 'active-link')
+    const toolOrder = () => utilityActions.children
+      .filter(el => ['button', 'div', 'details'].includes(el.type))
+      .map(el => el.props['aria-label'] || el.props.class)
+    assert.deepEqual(toolOrder(), ['链接', '打开项目文件夹', '发布', 'manage'])
+    assert.deepEqual(footerLinks.map(el => el.props['aria-label']), linkOrder)
+    assert.deepEqual(footerLinks.map(el => all(el).find(node => node.type === 'svg').props['data-icon']), ['globe', 'grid', 'server', 'github'])
     fixture.services[0].webState = 'unavailable'
     await vue.nextTick()
     assert.ok(!all(root).some(el => el.type === 'a'))
-    assert.equal(all(root).find(el => el.props['aria-label'] === '打开 URL').props.disabled, true)
+    assert.ok(!all(root).some(el => el.props['aria-label'] === '打开 URL'))
     fixture.status = 'degraded'
     fixture.services = [{ ...service(17655, 'backend'), health: 'unhealthy', healthReason: 'http_status:503', healthProbeUrl: 'http://localhost:17655/api/health' },
       { ...service(5284), health: 'unhealthy', statusScope: 'auxiliary', healthReason: 'http_status:400' }]
@@ -193,8 +254,16 @@ test('failed card has a direct icon button for this project log, outside collaps
     fixture.services = []
     fixture.status = 'stopped'
     await vue.nextTick()
+    assert.ok(menuLog(), 'stopped projects keep their menu log entry')
+    assert.deepEqual(toolOrder(), ['打开项目文件夹', '发布', 'manage'])
     const stoppedRows = all(root).filter(el => el.props.class === 'svc-row')
     assert.equal(stoppedRows.length, 0, 'last-known addresses belong only in runtime details')
+    const pills = all(root).filter(el => el.props.class === 'quick-link-pill')
+    assert.deepEqual(pills.map(el => el.props['aria-label']), linkOrder)
+    assert.ok(!all(root).some(el => el.props['aria-label'] === '新建链接'), 'hide add after the third custom link')
+    await quickLinks.saveQuickLinks(fixture, current => current.slice(0, 2))
+    await vue.nextTick()
+    assert.ok(all(root).some(el => el.props['aria-label'] === '新建链接'), 'repository does not consume a custom link slot')
     for (const state of ['checking', 'unknown', 'running', 'conflict']) {
       fixture.runtimeCheck = { state, message: 'Runtime check fixture', conflicts: state === 'conflict' ? [{port:3000,pid:99,name:'other.exe'}] : [] }
       fixture.status = state === 'running' ? 'running' : state === 'conflict' ? 'stopped' : state
@@ -205,7 +274,7 @@ test('failed card has a direct icon button for this project log, outside collaps
       assert.ok(!labels.some(text => unsafe.includes(text)), state + ' must not offer unsafe controls')
       if (state === 'running') assert.ok(labels.includes('重启'), 'observed running projects retain the verified restart dialog entry')
       assert.ok(current.some(el => el.props.class === 'runtime-notice'))
-      assert.ok(current.some(el => el.type === 'button' && el.props['aria-label'] === '查看日志'))
+      assert.ok(menuLog(), state + ' keeps logs available in the more menu')
     }
 
     fixture.runtimeCheck = { state: 'running' }
@@ -220,7 +289,7 @@ test('failed card has a direct icon button for this project log, outside collaps
       assert.ok(all(action).some(el => el.text === (status === 'stopped' ? '等待恢复' : '正在恢复，等待结果')))
       assert.ok(!current.some(el => el.props.class === 'runtime-notice'), 'hide contradictory external restart instruction')
       assert.match(statusNode().props.class, /starting/, 'recovery marker must match the waiting label even if the process is running')
-      const log = current.find(el => el.props['aria-label'] === '查看日志')
+      const log = menuLog()
       assert.ok(!log.props.disabled)
       for (let parent = log.parent; parent; parent = parent.parent) assert.ok(!parent.props.disabled, 'logs remain usable')
       assert.ok(!current.filter(el => el.type === 'button').some(el => ['启动', '停止', '重启'].includes(all(el).map(n => n.text).join('').trim())))

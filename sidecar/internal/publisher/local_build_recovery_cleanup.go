@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 type recoveryRemoval struct {
@@ -54,7 +56,7 @@ func cleanupRecordedLocalSnapshot(ctx context.Context, plan *localBuildPlan) err
 			return walkErr
 		}
 		info, err := os.Lstat(path)
-		if err != nil || isPathLink(info) || (!info.IsDir() && !info.Mode().IsRegular()) {
+		if err != nil || projectpath.IsLink(info) || (!info.IsDir() && !info.Mode().IsRegular()) {
 			return errors.New("临时目录含有链接或非普通文件，未清理")
 		}
 		item := &recoveryRemoval{path: path, info: info}
@@ -79,7 +81,7 @@ func cleanupRecordedLocalSnapshot(ctx context.Context, plan *localBuildPlan) err
 		}
 		item := removals[i]
 		latest, err := os.Lstat(item.path)
-		if err != nil || isPathLink(latest) || !os.SameFile(item.info, latest) {
+		if err != nil || projectpath.IsLink(latest) || !os.SameFile(item.info, latest) {
 			return errors.New("临时目录在清理期间被替换，已停止")
 		}
 		if item.unlock != nil {

@@ -195,7 +195,7 @@ func (s *Server) handleDesktopUpdateRestore(w http.ResponseWriter, r *http.Reque
 			writeError(w, 409, "项目尚未停止，暂不能恢复；请等待停止完成后重试。")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"status": rt.GetStatus()})
+		writeJSON(w, 200, map[string]any{"status": rt.GetStatus(), "runId": rt.RunID})
 		return
 	}
 	a, err := s.Store.GetApp(p.ID)
@@ -218,5 +218,10 @@ func (s *Server) handleDesktopUpdateRestore(w http.ResponseWriter, r *http.Reque
 		writeError(w, 409, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"status": "starting"})
+	rt, alive := s.Manager.Registry.Get(p.ID)
+	if !alive {
+		writeError(w, 409, "项目启动后已退出，请查看项目记录")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"status": rt.GetStatus(), "runId": rt.RunID})
 }

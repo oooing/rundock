@@ -13,6 +13,8 @@ func TestChineseStartupAndDuplicateEntries(t *testing.T) {
 	wrapper := "@echo off\r\ncd /d \"%~dp0code\"\r\ncall node scripts/start-preview.mjs --open\r\n"
 	main := fixtureFile(t, root, "启动博客.cmd", wrapper)
 	duplicate := fixtureFile(t, root, "启动博客Demo.cmd", wrapper)
+	// This sorts before the main script lexically but launches a separate test service.
+	fixtureFile(t, root, "启动X同步本地测试.cmd", "echo test service")
 	fixtureFile(t, root, "管理博客.cmd", "@echo off\ncd /d \"%~dp0code\"\ncall node scripts/start-preview.mjs\nstart \"\" \"http://127.0.0.1:17653/admin\"\n")
 	fixtureFile(t, root, "code/scripts/start-preview.mjs", "const url = 'http://127.0.0.1:17653/'; const health = 'http://127.0.0.1:8788/api/health';")
 	fixtureFile(t, root, "code/package.json", `{"scripts":{"dev":"node scripts/dev.mjs"}}`)
@@ -26,14 +28,20 @@ func TestChineseStartupAndDuplicateEntries(t *testing.T) {
 	if got.Options[0].RelativePath != "启动博客.cmd" || !got.Options[0].Recommended {
 		t.Fatalf("wrong recommendation: %+v", got.Options)
 	}
-	if len(got.Options) != 4 {
+	if len(got.Options) != 5 {
 		t.Fatalf("unexpected candidates: %+v", got.Options)
 	}
-	found := false
+	found, hasTestService := false, false
 	for _, option := range got.Options {
+		if option.RelativePath == "启动X同步本地测试.cmd" {
+			hasTestService = !option.Recommended && option.DuplicateOf == ""
+		}
 		if option.RelativePath == "启动博客Demo.cmd" {
 			found = option.DuplicateOf == "启动博客.cmd"
 		}
+	}
+	if !hasTestService {
+		t.Fatal("test service should remain available as a distinct manual choice")
 	}
 	if !found {
 		t.Fatal("duplicate wrapper not marked")

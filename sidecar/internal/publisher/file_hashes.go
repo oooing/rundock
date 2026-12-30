@@ -2,8 +2,6 @@ package publisher
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,7 +14,7 @@ func fileHashesContext(ctx context.Context, repo string, changes []FileChange, e
 	results := make([]string, len(changes))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for worker := 0; worker < 4; worker++ {
+	for worker := 0; worker < min(4, len(changes)); worker++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -25,19 +23,12 @@ func fileHashesContext(ctx context.Context, repo string, changes []FileChange, e
 				if ctx.Err() != nil {
 					continue
 				}
-				file, err := os.Open(filepath.Join(repo, filepath.FromSlash(changes[index].Path)))
-				if err != nil {
+				path, err := secureProjectPath(repo, changes[index].Path, false)
+				if os.IsNotExist(err) {
 					results[index] = "<missing>"
-					continue
+				} else if err == nil {
+					results[index], _, _ = sourceDigest(ctx, path, buffer)
 				}
-				hash := sha256.New()
-				_, err = io.CopyBuffer(hash, contextHashReader{ctx, file}, buffer)
-				_ = file.Close()
-				if err != nil {
-					results[index] = "<missing>"
-					continue
-				}
-				results[index] = hex.EncodeToString(hash.Sum(nil))
 			}
 		}()
 	}
@@ -59,9 +50,14 @@ dispatch:
 	}
 	out := make(map[string]string, len(changes))
 	for index, change := range changes {
-		if !excluded[filepath.ToSlash(change.Path)] {
-			out[filepath.ToSlash(change.Path)] = results[index]
+		path := filepath.ToSlash(change.Path)
+		if excluded[path] {
+			continue
 		}
+		if results[index] == "" {
+			return nil, &Error{Code: "git_status_failed", Message: "文件无法读取或在检查期间发生变化，请重新检查：" + path}
+		}
+		out[path] = results[index]
 	}
 	return out, nil
 }

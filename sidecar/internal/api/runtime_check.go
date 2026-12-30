@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -15,16 +17,27 @@ import (
 	"github.com/launcher-sidecar/internal/store"
 )
 
+const runtimeSnapshotMaxAge = 30 * time.Second
+
 // Share a bounded system snapshot across cards. Rendering never blocks on WMI;
 // start requests fresh evidence under the existing startup lock.
 type runtimeMonitor struct {
-	mu        sync.RWMutex
-	gate      chan struct{}
-	read      func() (recovery.RuntimeSnapshot, error)
-	snapshot  recovery.RuntimeSnapshot
-	checked   time.Time
-	err       error
-	diagnoses map[string]cachedPortDiagnosis
+	mu         sync.RWMutex
+	gate       chan struct{}
+	wake       chan struct{}
+	generation uint64
+	ended      map[string]uint64
+	read       func() (recovery.RuntimeSnapshot, error)
+	snapshot   recovery.RuntimeSnapshot
+	checked    time.Time
+	err        error
+	diagnoses  map[string]cachedPortDiagnosis
+	views      map[string]observedProject
+}
+
+type observedProject struct {
+	config string
+	state  recovery.Observation
 }
 
 type cachedPortDiagnosis struct {
@@ -49,11 +62,13 @@ func (s *Server) readProjectRuntimeSnapshot() (recovery.RuntimeSnapshot, error) 
 	for _, rt := range s.Manager.Registry.All() {
 		if s.Manager.Registry.IsRunning(rt.AppID) {
 			snapshot.ManagedRoots = append(snapshot.ManagedRoots, recovery.ProcessOwner{AppID: rt.AppID, PID: rt.RootPID, Created: rt.RootCreated})
-			if h, ok := rt.ProcessHandle.(interface {
-				Members() (map[int]uint64, bool, error)
-			}); ok {
+			if h := rt.ProcessHandle; h != nil {
 				members, _, err := h.Members()
 				if err != nil {
+					// A job handle can close while a slow survey is reading it.
+					if current, ok := s.Manager.Registry.Get(rt.AppID); !ok || current != rt || !s.Manager.Registry.IsRunning(rt.AppID) {
+						continue
+					}
 					return recovery.RuntimeSnapshot{}, err
 				}
 				for pid, created := range members {
@@ -66,23 +81,108 @@ func (s *Server) readProjectRuntimeSnapshot() (recovery.RuntimeSnapshot, error) 
 }
 
 func (m *runtimeMonitor) refresh(ctx context.Context) error {
-	select {
-	case m.gate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-m.gate }()
-	snapshot, err := m.read()
-	if err != nil {
-		log.Printf("[runtime-check] snapshot failed: %v", err)
-	}
-	m.mu.Lock()
-	m.snapshot, m.err, m.checked = snapshot, err, time.Now()
-	m.mu.Unlock()
+	_, err := m.fresh(ctx)
 	return err
 }
 
+// Share only scans that began after this request. In particular a start
+// following a stop must never reuse a scan that still included the old PID.
+func (m *runtimeMonitor) fresh(ctx context.Context) (recovery.RuntimeSnapshot, error) {
+	m.mu.RLock()
+	requested := m.generation
+	m.mu.RUnlock()
+	select {
+	case m.gate <- struct{}{}:
+	case <-ctx.Done():
+		return recovery.RuntimeSnapshot{}, ctx.Err()
+	}
+	defer func() { <-m.gate }()
+	if err := ctx.Err(); err != nil {
+		return recovery.RuntimeSnapshot{}, err
+	}
+	m.mu.Lock()
+	if m.generation != requested && time.Since(m.checked) <= runtimeSnapshotMaxAge {
+		snapshot, err := m.snapshot, m.err
+		m.mu.Unlock()
+		return snapshot, err
+	}
+	m.generation++
+	m.mu.Unlock()
+	// Processes are read first. A slow query must not reset their age when it
+	// eventually completes, including when a subsequent attempt succeeds.
+	checked := time.Now()
+	snapshot, err := m.read()
+	// A timed-out OS query has no evidence to publish. Allow one prompt
+	// retry of the *read* before invalidating every idle card. Never repeat
+	// launch/stop work or extend permission to use an expired snapshot.
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		log.Print("[runtime-check] process query timed out; retrying snapshot")
+		checked = time.Now()
+		snapshot, err = m.read()
+	}
+	views := make(map[string]observedProject, len(snapshot.Projects))
+	if err == nil {
+		snapshot = recovery.PrepareSnapshot(snapshot)
+		for _, a := range snapshot.Projects {
+			if a != nil {
+				views[a.ID] = observedProject{config: launchFingerprint(a), state: snapshot.Observe(a)}
+			}
+		}
+	}
+	if err == nil && time.Since(checked) > runtimeSnapshotMaxAge {
+		err = context.DeadlineExceeded
+	}
+	if err != nil {
+		snapshot, views = recovery.RuntimeSnapshot{}, nil
+		log.Printf("[runtime-check] snapshot failed: %v", err)
+	}
+	m.mu.Lock()
+	m.snapshot, m.err, m.checked, m.views = snapshot, err, checked, views
+	for id, ended := range m.ended {
+		if m.generation > ended {
+			delete(m.ended, id)
+		}
+	}
+	m.mu.Unlock()
+	// The inventory is shared, but permission to act belongs to this request.
+	if err := ctx.Err(); err != nil {
+		return recovery.RuntimeSnapshot{}, err
+	}
+	return snapshot, err
+}
+
+// Coalesce rapid starts. The delayed scan also sees the spawned interpreter's
+// workers. A signal arriving during a scan schedules one more, never a backlog.
+func (m *runtimeMonitor) requestScan() {
+	if m == nil {
+		return
+	}
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *runtimeMonitor) endedRun(id string) {
+	m.mu.Lock()
+	if m.ended == nil {
+		m.ended = map[string]uint64{}
+	}
+	m.ended[id] = m.generation
+	delete(m.diagnoses, id)
+	m.mu.Unlock()
+	m.requestScan()
+}
+
 func (s *Server) observeRuntime(a *store.App) *recovery.Observation {
+	if s.runtimeMonitor == nil || s.Manager.Registry.IsRunning(a.ID) {
+		return nil
+	}
+	known, err := s.Store.ListLatestServicesByApp(a.ID)
+	return s.observeWithHistory(a, known, err)
+}
+
+func (s *Server) observeWithHistory(a *store.App, known []*store.AppService, historyErr error) *recovery.Observation {
 	if s.runtimeMonitor == nil || s.Manager.Registry.IsRunning(a.ID) {
 		return nil
 	}
@@ -90,19 +190,27 @@ func (s *Server) observeRuntime(a *store.App) *recovery.Observation {
 	m.mu.RLock()
 	snapshot, checked, err := m.snapshot, m.checked, m.err
 	cached := m.diagnoses[a.ID]
+	view, found := m.views[a.ID]
+	_, ended := m.ended[a.ID]
 	m.mu.RUnlock()
+	if ended {
+		// Stop has verified the process group. Ignore all overlapping scans
+		// until a new scan sees the system after that verified exit.
+		return &recovery.Observation{State: "clear", Services: []*store.AppService{}}
+	}
 	if checked.IsZero() {
 		return &recovery.Observation{State: "checking", Message: "正在检查项目进程和端口…"}
 	}
-	if err != nil || time.Since(checked) > 30*time.Second {
+	if err != nil || historyErr != nil || time.Since(checked) > runtimeSnapshotMaxAge {
 		return &recovery.Observation{State: "unknown", Message: "暂时无法确认项目状态，已暂停启动，请稍后重新检查。"}
 	}
-	known, e := s.Store.ListLatestServicesByApp(a.ID)
-	if e != nil {
-		return &recovery.Observation{State: "unknown", Message: "暂时无法确认项目状态，已暂停启动，请稍后重新检查。"}
+	config := launchFingerprint(a)
+	observation := view.state
+	if !found || view.config != config || a.TemporaryPort != nil {
+		observation = snapshot.Observe(a)
 	}
-	observation := recovery.InspectRuntime(a, known, snapshot)
-	if cached.expires.After(time.Now()) && cached.config == launchFingerprint(a) && observation.State != "running" {
+	observation = observation.WithServices(a, known)
+	if cached.expires.After(time.Now()) && cached.config == config && observation.State != "running" {
 		return &cached.observation
 	}
 	return &observation
@@ -115,7 +223,7 @@ func (s *Server) filterServiceProcesses(id string, members map[int]uint64) map[i
 	m.mu.RLock()
 	snapshot, checked, err := m.snapshot, m.checked, m.err
 	m.mu.RUnlock()
-	if err != nil || checked.IsZero() || time.Since(checked) > 30*time.Second {
+	if err != nil || time.Since(checked) > runtimeSnapshotMaxAge {
 		return nil
 	}
 	for _, a := range snapshot.Projects {
@@ -127,50 +235,42 @@ func (s *Server) filterServiceProcesses(id string, members map[int]uint64) map[i
 }
 
 // Classification uses the same cached process evidence as ownership discovery.
-func (s *Server) auxiliaryServiceProcesses(members map[int]uint64) map[int]bool {
+func (s *Server) classifyServiceProcesses(members map[int]uint64) (auxiliary, shared map[int]bool) {
 	m := s.runtimeMonitor
 	m.mu.RLock()
 	snapshot, checked, err := m.snapshot, m.checked, m.err
 	m.mu.RUnlock()
-	if err != nil || checked.IsZero() || time.Since(checked) > 30*time.Second {
-		return nil
+	if err != nil || time.Since(checked) > runtimeSnapshotMaxAge {
+		return nil, nil
 	}
-	return recovery.AuxiliaryServiceProcesses(snapshot, members)
+	return recovery.ClassifyServiceProcesses(snapshot, members)
 }
 
-func (s *Server) checkBeforeStart(ctx context.Context, a *store.App) error {
+func (s *Server) validateLaunch(ctx context.Context, a *store.App, scope recovery.LaunchScope) error {
 	if s.runtimeMonitor == nil {
 		return nil
 	}
-	for _, rt := range s.Manager.Registry.All() {
-		if !s.Manager.Registry.IsRunning(rt.AppID) {
-			continue
-		}
-		peer, err := s.Store.GetApp(rt.AppID)
-		if err != nil {
-			return fmt.Errorf("暂时无法确认项目状态，已暂停启动，请稍后重新检查。")
-		}
-		if peer != nil && recovery.SameProject(a.Cwd, peer.Cwd) {
-			return fmt.Errorf("项目已在运行，请勿重复启动。")
-		}
+	same, pending, err := s.managedConflict(scope)
+	if err != nil {
+		return fmt.Errorf("暂时无法确认项目状态，已暂停启动，请稍后重新检查。")
+	}
+	if same {
+		return fmt.Errorf("项目已在运行，请勿重复启动。")
+	}
+	if pending {
+		return fmt.Errorf("此固定端口已有项目正在启动，请稍后重试。")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := s.runtimeMonitor.refresh(ctx); err != nil {
+	snapshot, err := s.runtimeMonitor.fresh(ctx)
+	if err != nil {
 		return fmt.Errorf("暂时无法确认项目状态，已暂停启动，请稍后重新检查。")
 	}
-	s.runtimeMonitor.mu.RLock()
-	snapshot := s.runtimeMonitor.snapshot
-	s.runtimeMonitor.mu.RUnlock()
-	known, err := s.Store.ListLatestServicesByApp(a.ID)
-	if err != nil {
-		return fmt.Errorf("无法确认项目服务，请稍后重新检查")
-	}
-	observation := recovery.InspectRuntime(a, known, snapshot)
+	observation := snapshot.ObserveBindings(a, scope.Bindings)
 	if observation.State == "running" {
 		return fmt.Errorf("%s", observation.Message)
 	}
-	denied, dualStack, err := freshBindingEvidence(a, snapshot)
+	denied, dualStack, err := freshBindingEvidence(scope.Bindings, snapshot)
 	if err != nil {
 		return err
 	}
@@ -200,14 +300,27 @@ func (s *Server) checkBeforeStart(ctx context.Context, a *store.App) error {
 	return nil
 }
 
+type dashboardEvidence struct {
+	runtime  *recovery.Observation
+	recovery *projectUpdateRecovery
+}
+
 func (s *Server) monitorRuntime(ctx context.Context) {
 	delay := time.Duration(0)
+	retry := time.Second
+	var previous map[string]dashboardEvidence
 	for {
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-s.runtimeMonitor.wake:
+			timer.Stop()
+			if delay > 150*time.Millisecond {
+				delay = 150 * time.Millisecond
+				continue
+			}
 		case <-timer.C:
 		}
 		err := s.runtimeMonitor.refresh(ctx)
@@ -216,17 +329,49 @@ func (s *Server) monitorRuntime(ctx context.Context) {
 		}
 		delay = 10 * time.Second
 		if err != nil {
-			delay = 30 * time.Second
+			delay, retry = retry, min(retry*2, 30*time.Second)
+		} else {
+			retry = time.Second
+			s.Launcher.RefreshStarting()
 		}
 		if s.Hub != nil {
-			apps, _ := s.Store.ListApps()
-			for _, a := range apps {
-				if !s.Manager.Registry.IsRunning(a.ID) {
-					s.Hub.BroadcastStatus(a.ID, "", "", "")
-				}
-			}
+			previous = s.publishRuntimeChanges(previous)
 		}
 	}
+}
+
+// The periodic scan only invalidates cards whose visible evidence changed.
+// Recheck browser availability in the background even on quiet healthy runs.
+func (s *Server) publishRuntimeChanges(previous map[string]dashboardEvidence) map[string]dashboardEvidence {
+	apps, known, err := s.Store.Dashboard()
+	if err != nil {
+		return previous
+	}
+	// A diagnosis may have been returned by an explicit check between two
+	// identical background observations. Its expiry also invalidates that card.
+	m := s.runtimeMonitor
+	m.mu.Lock()
+	expired := map[string]bool{}
+	for id, d := range m.diagnoses {
+		if !time.Now().Before(d.expires) {
+			expired[id] = true
+			delete(m.diagnoses, id)
+		}
+	}
+	m.mu.Unlock()
+	update := s.readUpdateRecovery()
+	next := make(map[string]dashboardEvidence, len(apps))
+	for _, a := range apps {
+		check := s.observeWithHistory(a, known[a.ID], nil)
+		next[a.ID] = dashboardEvidence{runtime: check, recovery: update.forApp(s, a)}
+		if expired[a.ID] || !reflect.DeepEqual(previous[a.ID], next[a.ID]) {
+			s.Hub.BroadcastStatus(a.ID, "", "", "")
+		}
+		if s.webEntries != nil && (check == nil || len(check.Services) > 0) {
+			s.projectView(a, known[a.ID], nil, nil)
+		}
+	}
+	return next
 }
 
 func (s *Server) handleRuntimeCheck(w http.ResponseWriter, r *http.Request, id string) {

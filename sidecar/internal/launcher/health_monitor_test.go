@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/launcher-sidecar/internal/app"
+	"github.com/launcher-sidecar/internal/logbus"
 	"github.com/launcher-sidecar/internal/store"
 )
 
@@ -53,6 +54,71 @@ func healthTestSnapshot(t *testing.T, l *Launcher, rt *app.Runtime, id string) *
 	}
 	t.Fatal("service missing", id)
 	return nil
+}
+
+func TestHealthMonitorRecoversInterruptedWrites(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name, target   string
+		alreadyRunning bool
+	}{
+		{"first probe", "health ON app_services", false},
+		{"running probe", "health ON app_services", true},
+		{"run status", "last_status ON apps", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, rt := healthTestLauncher(t)
+			addHealthTestService(t, l, rt, "svc", server)
+			checks := map[string]*serviceHealthCheck{}
+			now := time.Now()
+			tick := func() { l.recheckAndAggregate(rt.AppID, rt, nil, checks, now, nil) }
+			if tc.alreadyRunning {
+				tick()
+				now = now.Add(healthyCheckInterval + time.Second)
+			}
+			l.Hub = logbus.NewHub()
+			messages, unsubscribe := l.Hub.Register()
+			defer unsubscribe()
+			transitions := 0
+			l.Manager.OnStatus = func(_, _, _, _ string) { transitions++ }
+			if _, err := l.Store.DB().Exec("CREATE TRIGGER reject_write BEFORE UPDATE OF " + tc.target +
+				" BEGIN SELECT RAISE(ABORT,'write interrupted'); END"); err != nil {
+				t.Fatal(err)
+			}
+			tick()
+			if tc.target == "last_status ON apps" {
+				last, err := l.Store.GetLatestRun(rt.AppID)
+				if err != nil || last == nil || last.Status != app.StatusStarting || rt.GetStatus() != app.StatusRunning {
+					t.Fatalf("failed status write did not roll back: run=%+v runtime=%s err=%v", last, rt.GetStatus(), err)
+				}
+			} else if rt.GetStatus() == app.StatusRunning || len(messages) != 0 {
+				t.Fatalf("published an uncommitted probe: runtime=%s events=%d", rt.GetStatus(), len(messages))
+			}
+			if _, err := l.Store.DB().Exec("DROP TRIGGER reject_write"); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(3 * time.Second)
+			tick()
+			row, err := l.Store.GetApp(rt.AppID)
+			if err != nil || row == nil || row.LastStatus != app.StatusRunning {
+				t.Fatalf("app after recovery: %+v err=%v", row, err)
+			}
+			last, err := l.Store.GetLatestRun(rt.AppID)
+			if err != nil || last == nil || last.ID != rt.RunID || last.Status != app.StatusRunning || rt.GetStatus() != last.Status {
+				t.Fatalf("run after recovery: %+v runtime=%s err=%v", last, rt.GetStatus(), err)
+			}
+			wantTransitions := 1
+			if tc.alreadyRunning {
+				wantTransitions = 2 // degraded, then running
+			}
+			if svc := healthTestSnapshot(t, l, rt, "svc"); svc.Health != "healthy" || len(messages) != 1 || transitions != wantTransitions {
+				t.Fatalf("health=%s service events=%d status events=%d", svc.Health, len(messages), transitions)
+			}
+		})
+	}
 }
 
 func TestHealthMonitorRechecksDebouncesAndRecovers(t *testing.T) {
@@ -225,4 +291,38 @@ func TestDeclaredServicesExcludeAuxiliaryFailureButRetainRealFailures(t *testing
 	if rt.GetStatus() != app.StatusRunning || healthTestSnapshot(t, l, rt, "primary").HealthReason != "" {
 		t.Fatal("recovery retained failure notice")
 	}
+}
+
+func TestChangedListenerInvalidatesCachedHealthWithoutProbing(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	l, rt := healthTestLauncher(t)
+	addHealthTestService(t, l, rt, "entry", server)
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	round := &runListeners{verified: true, owned: map[int]bool{port: true}, foreign: map[int]bool{}}
+	r := &startupReadiness{urls: map[int]string{port: server.URL}, listeners: round}
+	checks := map[string]*serviceHealthCheck{}
+	now := time.Now()
+	check := func(after time.Duration, want string, requests int32) {
+		t.Helper()
+		l.recheckAndAggregate(rt.AppID, rt, nil, checks, now.Add(after), r)
+		if rt.GetStatus() != want || hits.Load() != requests {
+			t.Fatalf("status=%s hits=%d", rt.GetStatus(), hits.Load())
+		}
+	}
+	check(0, app.StatusRunning, 1)
+	round.foreign[port] = true
+	check(time.Second, app.StatusDegraded, 1)
+	if s := healthTestSnapshot(t, l, rt, "entry"); s.HealthReason != "owner_changed" {
+		t.Fatal(s.HealthReason)
+	}
+	round.verified = false
+	delete(round.foreign, port)
+	check(10*time.Second, app.StatusDegraded, 1)
+	round.verified = true
+	check(11*time.Second, app.StatusRunning, 2)
 }

@@ -150,8 +150,13 @@ try {
   checks.push('vertical grip left of logo/title and horizontal top-center grip: compact alignment, hover, focus, real pointer drag and Alt-arrow reorder in both icon styles')
   // Decoration is clipped separately; menus remain usable above card contents.
   await card(0).locator('.role-btn').first().click()
-  const roleButton = card(0).locator('.role-menu button').first()
-  assert.ok(await roleButton.evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }))
+  const roleButtons = card(0).locator('.role-menu button')
+  await roleButtons.last().waitFor({ state: 'visible' })
+  const obscured = await roleButtons.evaluateAll(buttons => buttons.filter(button => {
+    const r = button.getBoundingClientRect()
+    return !button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+  }).map(button => button.textContent.trim()))
+  assert.deepEqual(obscured, [], 'The next card row must not cover the bottom of the service menu')
   await page.keyboard.press('Escape')
   await card(0).getByLabel('更多操作', { exact: true }).click()
   await card(0).getByRole('button', { name: '改名', exact: true }).click()

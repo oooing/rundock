@@ -2,10 +2,26 @@ import { reactive } from 'vue'
 import { api } from '@/api/http'
 import type { AppView } from '@/types'
 
+export const MAX_QUICK_LINKS = 3
+export const linkIcons = {
+  globe: '生产服',
+  flask: '测试服',
+  grid: '管理后台',
+  book: '文档',
+  code: 'API',
+  activity: '监控',
+  database: '数据库',
+  server: '服务器',
+  github: 'GitHub',
+  link: '通用',
+} as const
+export type LinkIcon = keyof typeof linkIcons
+
 export interface QuickExternalLink {
   id: string
   name: string
   url: string
+  icon?: LinkIcon
 }
 
 const legacyKey = 'rundock.ui.quickLinks'
@@ -40,13 +56,49 @@ export function normalizeExternalUrl(raw: string): string {
   }
 }
 
+// Only infer a visual hint. Never visit a target or send a link to a remote service.
+const iconRules: [LinkIcon, RegExp][] = [
+  ['book', /文档|手册|指南|教程|知识库|帮助|\b(docs?|documentation|wiki|guide|help|manual|readme|notion)\b/i],
+  ['activity', /监控|告警|状态页|日志|指标|\b(metrics|monitoring|monitor|status|grafana|sentry|logs?|prometheus)\b/i],
+  ['grid', /后台|管理端|控制台|仪表盘|管理面板|\b(admin|dashboard|console|panel|cms|manage|management)\b/i],
+  ['database', /数据库|数据源|\b(db|database|mysql|postgres|redis|mongo(db)?|phpmyadmin)\b/i],
+  ['code', /接口|\b(api|swagger|openapi|postman|graphql)\b/i],
+  ['flask', /测试|预发|开发环境|开发服|体验服|沙盒|预览|\b(dev|test|testing|stage|staging|uat|qa|sandbox|preview|demo)\b/i],
+  ['globe', /生产|正式|线上|官网|网站|首页|主页|前台|\b(prod|production|live|www|home|homepage|website)\b/i],
+  ['server', /服务器|主机|后端|运维|\b(host|server|backend|nas|ssh)\b/i],
+  ['github', /\bgithub\b/i],
+]
+
+function matchIcon(text: string) {
+  const words = text.replace(/_/g, ' ')
+  return iconRules.find(([, pattern]) => pattern.test(words))?.[0]
+}
+
+export function suggestLinkIcon(name: string, url: string): LinkIcon {
+  const named = matchIcon(name)
+  if (named) return named
+  const normalized = normalizeExternalUrl(url)
+  if (!normalized) return 'link'
+  const { hostname, pathname } = new URL(normalized)
+  if (hostname === 'github.com' || hostname.endsWith('.github.com')) return 'github'
+  // Ignore query strings and fragments. GitHub branding requires a matching host.
+  const hint = matchIcon(pathname) || matchIcon(hostname)
+  return hint && hint !== 'github' ? hint : 'link'
+}
+
+export function quickLinkIcon(link: QuickExternalLink): LinkIcon {
+  return link.icon ?? suggestLinkIcon(link.name, link.url)
+}
+
 function parseLinks(value: unknown): QuickExternalLink[] {
   if (!Array.isArray(value)) throw new Error('Invalid quick link list')
   return value.map(item => {
     const name = typeof item?.name === 'string' ? item.name.trim() : ''
     const url = typeof item?.url === 'string' ? normalizeExternalUrl(item.url) : ''
     if (!name || !url || typeof item.id !== 'string' || !item.id) throw new Error('Invalid quick link')
-    return { id: item.id, name, url }
+    const link: QuickExternalLink = { id: item.id, name, url }
+    if (typeof item.icon === 'string' && Object.prototype.hasOwnProperty.call(linkIcons, item.icon)) link.icon = item.icon
+    return link
   })
 }
 
@@ -153,7 +205,10 @@ export async function saveQuickLinks(project: Project, change: (current: readonl
   await (loading ?? retryLoad())
   const key = projectKey(project)
   if (unreadable.has(key)) throw new Error('Cannot overwrite unreadable links')
-  const next = change(quickLinksFor(project))
+  const current = quickLinksFor(project)
+  const next = change(current)
+  // Preserve older lists above the new limit. Edits and deletions stay possible.
+  if (next.length > MAX_QUICK_LINKS && next.length > current.length) throw new Error('Quick link limit reached')
   // An empty array is intentional. It prevents an old WebView copy from
   // bringing back the last deleted link on the next launch.
   await api.setSettings({ [prefix + key]: JSON.stringify(next) })

@@ -1,9 +1,10 @@
 package api
 
 import (
+	"time"
+
 	"github.com/launcher-sidecar/internal/recovery"
 	"github.com/launcher-sidecar/internal/store"
-	"time"
 )
 
 // This small cache exists only for display between explicit diagnosis and the
@@ -24,12 +25,7 @@ func (s *Server) cachePortDiagnosis(a *store.App, result portResolution) {
 		m.diagnoses = map[string]cachedPortDiagnosis{}
 	}
 	now := time.Now()
-	for id, c := range m.diagnoses {
-		if !c.expires.After(now) {
-			delete(m.diagnoses, id)
-		}
-	}
-	if len(m.diagnoses) >= 128 {
+	if _, existing := m.diagnoses[a.ID]; !existing && len(m.diagnoses) >= 128 {
 		return
 	}
 	m.diagnoses[a.ID] = cachedPortDiagnosis{config: launchFingerprint(a), expires: now.Add(10 * time.Second), observation: observation}

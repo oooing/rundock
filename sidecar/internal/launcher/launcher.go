@@ -13,10 +13,14 @@ import (
 	"github.com/launcher-sidecar/internal/adapter"
 	"github.com/launcher-sidecar/internal/app"
 	"github.com/launcher-sidecar/internal/diagnostics"
+	"github.com/launcher-sidecar/internal/entry"
+	"github.com/launcher-sidecar/internal/importer"
 	"github.com/launcher-sidecar/internal/logbus"
 	"github.com/launcher-sidecar/internal/portoverride"
 	"github.com/launcher-sidecar/internal/probe"
 	"github.com/launcher-sidecar/internal/proc"
+	"github.com/launcher-sidecar/internal/recovery"
+	"github.com/launcher-sidecar/internal/security"
 	"github.com/launcher-sidecar/internal/store"
 )
 
@@ -27,12 +31,13 @@ type Launcher struct {
 	Hub         *logbus.Hub
 	Registry    *adapter.Registry
 	Diagnostics *diagnostics.Service
-	BeforeStart func(context.Context, *store.App) error
+	BeforeStart func(context.Context, *store.App, recovery.LaunchScope) error
+	OnSpawn     func()
 	// Service discovery may narrow a native Job at known project boundaries.
 	// This never changes the process group's lifetime or stop ownership.
-	FilterServiceProcesses    func(string, map[int]uint64) map[int]uint64
-	AuxiliaryServiceProcesses func(map[int]uint64) map[int]bool
-	startProcess              func(context.Context, *proc.PreparedCommand, func(string)) (*proc.Handle, error)
+	FilterServiceProcesses   func(string, map[int]uint64) map[int]uint64
+	ClassifyServiceProcesses func(map[int]uint64) (auxiliary, shared map[int]bool)
+	startProcess             func(context.Context, *proc.PreparedCommand, func([]string)) (*proc.Handle, error)
 
 	// 每个 appID 的活跃编排上下文，停止时取用
 	mu   sync.Mutex
@@ -41,13 +46,16 @@ type Launcher struct {
 
 // runState 一个 app 当前启动的运行态（进程句柄 + collector + cancel）。
 type runState struct {
+	scan           chan struct{}
+	runID          string
 	exitDone       chan struct{}
 	stopIdentities map[int]uint64
 	handle         *proc.Handle
 	collector      *logbus.Collector
 	cancel         context.CancelFunc
+	scope          recovery.LaunchScope
 	rootPID        int
-	candidateURLs  []string // 从日志解析到的候选 URL（供服务发现优先使用）
+	candidatePorts map[int]bool
 }
 
 // New 创建 launcher。运行参数在每次操作时读取，保存后无需重启后台。
@@ -56,7 +64,7 @@ func New(s *store.Store, m *app.Manager, hub *logbus.Hub, reg *adapter.Registry)
 	l := &Launcher{
 		Store: s, Manager: m, Hub: hub, Registry: reg,
 		runs:         map[string]*runState{},
-		startProcess: proc.StartWithConPTY,
+		startProcess: proc.StartWithOutput,
 	}
 	return l
 }
@@ -103,6 +111,9 @@ func (l *Launcher) StartTemporary(ctx context.Context, appID string, port int) e
 }
 
 func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	a, err := l.Store.GetApp(appID)
 	if err != nil {
 		return fmt.Errorf("get app: %w", err)
@@ -113,8 +124,20 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 	if l.Manager.Registry.IsRunning(appID) {
 		return fmt.Errorf("app already running: %s", appID)
 	}
+	text, err := entry.ReadText(a.EntryScript)
+	if a.ScriptHash != "" && (err != nil || security.HashText(text) != a.ScriptHash) {
+		return fmt.Errorf("启动文件已变化或无法读取，请重新检查后启动")
+	}
+	if err != nil && entry.IsScript(a.EntryScript) {
+		return fmt.Errorf("启动就绪配置: %w", err)
+	}
+	directives, err := importer.ParseDirectives(text)
+	if err != nil {
+		return fmt.Errorf("启动就绪配置: %w", err)
+	}
+	readiness := &startupReadiness{urls: directives.Ready, openURL: directives.OpenURL}
 	if temporaryPort != 0 {
-		d, err := portoverride.Inspect(a)
+		d, err := portoverride.InspectText(a, text)
 		if err != nil {
 			return err
 		}
@@ -125,10 +148,6 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 	}
 
 	gracePeriod := durationFromSetting(l.Store, "grace_period_seconds", 8)
-	readiness, err := readStartupReadiness(a.EntryScript)
-	if err != nil {
-		return fmt.Errorf("启动就绪配置: %w", err)
-	}
 	if a.TemporaryPort != nil && a.HealthURL != "" {
 		readiness.urls[a.TemporaryPort.Port] = a.HealthURL
 	}
@@ -148,18 +167,28 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 		}
 		cmd, args, cwd, env = po.Cmd, po.Args, po.Cwd, po.Env
 		preparedByAdapter = true
-		// 回写，避免下次再 prepare
 		a.Cmd, a.Args, a.Cwd, a.Env = cmd, args, cwd, env
-		_ = l.Store.UpdateApp(a)
+		if a.TemporaryPort == nil {
+			if err := l.Store.UpdateApp(a); err != nil {
+				return fmt.Errorf("保存启动命令: %w", err)
+			}
+		}
 	}
 
+	scope := recovery.ScopeWithBindings(a, recovery.EntryBindings(a, text, directives))
 	if l.BeforeStart != nil {
-		if err := l.BeforeStart(ctx, a); err != nil {
+		if err := l.BeforeStart(ctx, a, scope); err != nil {
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Retain the last known services even when this attempt fails before discovery.
-	oldSvcs, _ := l.Store.ListLatestServicesByApp(appID)
+	oldSvcs, err := l.Store.ListLatestServicesByApp(appID)
+	if err != nil {
+		return fmt.Errorf("无法读取上次的服务记录: %w", err)
+	}
 	// 快照用户手动标注的角色（按端口），以便重启后还原到新 run 的服务上。
 	manualRoles := map[int]string{}
 	for _, s := range oldSvcs {
@@ -179,8 +208,8 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 	collector := logbus.NewCollector(l.Store, l.Hub, appID, runID)
 
 	// 重要：先 CreateRun 再写日志，保证日志挂在有效 run 下，打开「查看日志」能查到。
-	nowStr := time.Now().UTC().Format(time.RFC3339)
 	nowTime := time.Now()
+	nowStr := nowTime.UTC().Format(time.RFC3339Nano)
 	if err := l.Store.CreateRun(&store.AppRun{
 		ID: runID, AppID: appID, PID: 0, RootPID: 0,
 		Status: app.StatusStarting, StartedAt: nowStr,
@@ -216,49 +245,44 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 	collector.Debug(fmt.Sprintf("[启动] 启动前系统监听端口数=%d grace=%ds",
 		len(beforePorts), int(gracePeriod/time.Second)))
 
-	// 先占位 runState：日志回调可能在 spawn 返回前就打出 URL，不能丢。
-	rs := &runState{collector: collector, cancel: cancel, exitDone: make(chan struct{})}
-	l.mu.Lock()
-	l.runs[appID] = rs
-	l.mu.Unlock()
+	// 在本次运行对象上收集启动期间的输出，句柄就绪之后才让其他操作看到它。
+	rs := &runState{scope: scope, scan: make(chan struct{}, 1), runID: runID, collector: collector, cancel: cancel, exitDone: make(chan struct{})}
 
-	// 多服务：每个本地 URL / 裸端口都记入 candidate，供 discover 做 log-url 证据。
-	// batch 里 Start-Process 拉起的前后端子进程不在 root 进程树里，只能靠日志证据发现。
-	addCandidate := func(u string) {
-		if u == "" {
+	// ParseLine emits EventPortListen for both explicit URLs and port-only
+	// messages. Keep one hint per port, never a growing list of request URLs.
+	rs.candidatePorts = make(map[int]bool)
+	collector.OnEvent = func(_ *logbus.Collector, ev logbus.Event) {
+		if ev.Kind != logbus.EventPortListen || ev.Port <= 0 {
 			return
 		}
 		l.mu.Lock()
-		dup := false
-		for _, old := range rs.candidateURLs {
-			if old == u {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			rs.candidateURLs = append(rs.candidateURLs, u)
-		}
+		seen := rs.candidatePorts[ev.Port]
+		rs.candidatePorts[ev.Port] = true
 		l.mu.Unlock()
-		if !dup {
-			collector.Info(fmt.Sprintf("[日志解析] 发现 URL: %s", u))
+		if !seen {
+			collector.Info(fmt.Sprintf("[日志解析] 发现端口: %d", ev.Port))
 		}
 	}
-	collector.OnURL = func(_ *logbus.Collector, u string) { addCandidate(u) }
-	collector.OnEvent = func(_ *logbus.Collector, ev logbus.Event) {
-		// "on port 9100" 这类只有端口、没有完整 URL 的行
-		if ev.Kind == logbus.EventPortListen && ev.Port > 0 {
-			addCandidate(fmt.Sprintf("http://localhost:%d", ev.Port))
-		}
-	}
-
 	// 用 ConPTY 启动（提供完整伪控制台，让 timeout/pause/Ctrl+C 等正常工作）。
-	// ConPTY 不区分 stdout/stderr，统一走 OnStdout（logbus 会按内容推断级别）。
+	// ConPTY 不区分 stdout/stderr，统一走 OnOutput（logbus 会按内容推断级别）。
 	collector.Info("[启动] 正在创建进程（当前用户 ConPTY，无需管理员权限）...")
-	handle, err := l.startProcess(runCtx, &proc.PreparedCommand{Cmd: cmd, Args: args, Cwd: cwd, Env: env},
-		collector.OnStdout)
+	// A process survey or a database write may have taken seconds. Never
+	// launch a script that changed after its hash and bindings were checked.
+	if a.ScriptHash != "" || entry.IsScript(a.EntryScript) {
+		if current, readErr := entry.ReadText(a.EntryScript); readErr != nil || current != text {
+			err = fmt.Errorf("启动文件已变化或无法读取，请重新检查后启动")
+		}
+	}
+	var handle *proc.Handle
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		handle, err = l.startProcess(runCtx, &proc.PreparedCommand{Cmd: cmd, Args: args, Cwd: cwd, Env: env}, collector.OnOutput)
+	}
 	if err != nil {
 		collector.Error(fmt.Sprintf("[启动] 创建进程失败: %v", err))
+		collector.Finish()
 		if l.Diagnostics != nil {
 			l.Diagnostics.Record(diagnostics.Event{
 				AppID: appID, RunID: runID, Kind: "error", Severity: "error", Source: "launcher",
@@ -267,32 +291,34 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 			})
 		}
 		code := -1
-		_ = l.Store.UpdateRunStatus(runID, app.StatusFailed, &code)
-		_ = l.Store.TouchAppRuntime(appID, nowStr, "", app.StatusFailed)
-		l.mu.Lock()
-		delete(l.runs, appID)
-		l.mu.Unlock()
 		cancel()
+		if persistErr := l.Store.RecordRunStatus(appID, runID, app.StatusFailed, &code); persistErr != nil {
+			return fmt.Errorf("spawn: %w (记录启动结果失败: %w)", err, persistErr)
+		}
 		return fmt.Errorf("spawn: %w", err)
 	}
 
 	pid := handle.PID()
-	_ = l.Store.UpdateRunPID(runID, pid, pid)
+	if err := l.Store.UpdateRunPID(runID, pid, pid); err != nil {
+		// The live handle is still authoritative. Keep it available for Stop.
+		collector.Warn(fmt.Sprintf("[启动] 无法保存进程号 %d: %v", pid, err))
+	}
 
 	rt := &app.Runtime{
 		AppID: appID, RunID: runID, PID: pid, RootPID: pid,
 		RootCreated:   handle.IdentityCreated(),
 		ProcessHandle: handle,
 		Status:        app.StatusStarting, StartedAt: nowTime,
-		TemporaryPort: a.TemporaryPort,
+		TemporaryPort: a.TemporaryPort, OpenURL: readiness.openURL,
 	}
-	l.Manager.Registry.Set(appID, rt)
-	_ = l.Store.TouchAppRuntime(appID, nowStr, "", app.StatusStarting)
-
+	rs.handle, rs.rootPID = handle, pid
 	l.mu.Lock()
-	rs.handle = handle
-	rs.rootPID = pid
+	l.runs[appID] = rs
 	l.mu.Unlock()
+	l.Manager.Registry.Set(appID, rt)
+	if l.OnSpawn != nil {
+		l.OnSpawn()
+	}
 
 	collector.Info(fmt.Sprintf("[启动] 进程已创建 pid=%d rootPid=%d status=starting", pid, pid))
 	if l.Diagnostics != nil {
@@ -312,16 +338,31 @@ func (l *Launcher) start(ctx context.Context, appID string, temporaryPort int) e
 			collector.Warn("[退出] 启动脚本已结束，未留下可托管的后台进程；如果服务由系统服务或容器启动，请使用对应的管理入口")
 		}
 	}
-	go func() { defer close(rs.exitDone); l.watchExit(appID, rt, handle, cancel, collector) }()
+	go func() { defer close(rs.exitDone); l.watchExit(rt, rs) }()
 
 	// 后台：多服务发现 + 健康检查 + 综合状态（替代旧的单服务 watchHealth/observePorts）
 	hintedPorts := map[int]bool{}
 	for _, port := range a.PortHints {
 		hintedPorts[port] = true
 	}
-	go l.watchServices(appID, rt, beforePorts, manualRoles, probe.DeclaredRoles(a.EntryScript), hintedPorts, collector, readiness)
+	go l.watchServices(runCtx, rs.scan, appID, rt, beforePorts, manualRoles, probe.DeclaredRolesIn(a.EntryScript, text), hintedPorts, collector, readiness)
 
 	return nil
+}
+
+// ActiveScope is fixed at launch, even if a user later edits the project.
+func (l *Launcher) ActiveScope(rt *app.Runtime) (recovery.LaunchScope, error) {
+	l.mu.Lock()
+	rs := l.runs[rt.AppID]
+	l.mu.Unlock()
+	if rs != nil && rs.runID == rt.RunID {
+		return rs.scope, nil
+	}
+	peer, err := l.Store.GetApp(rt.AppID)
+	if err != nil || peer == nil {
+		return recovery.LaunchScope{}, err
+	}
+	return recovery.ScopeOf(peer), nil
 }
 
 // durationFromSetting 读 settings 里的秒数配置。

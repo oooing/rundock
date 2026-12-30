@@ -31,9 +31,38 @@ type PortListener struct {
 }
 
 // SnapshotListeners 获取当前所有 TCP 监听端口。
-// Windows 实现：解析 netstat -ano（无需管理员，比 GetExtendedTcpTable 的 cgo 路径更简单可靠）。
-// 非 Windows：用 net.Listen 试探（精度低但能跑）。
+// Windows 使用系统 TCP 监听表，无法读取时退回 netstat。
 func SnapshotListeners() []PortListener { return snapshotListenersOS() }
+
+// LocalListener reports whether a listener can receive loopback traffic.
+// A LAN-only address on the same port is not a match for a local URL.
+func LocalListener(p PortListener) bool {
+	if p.Addr == "" {
+		return true // Older observations have no address; keep all possible owners.
+	}
+	host, _, err := net.SplitHostPort(p.Addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip.IsLoopback() || ip.IsUnspecified()
+}
+
+// LocalPortOwned rejects mixed owners. A localhost URL can select either
+// loopback family and a wildcard listener may also accept dual-stack requests.
+func LocalPortOwned(listeners []PortListener, port int, owns func(int) bool) bool {
+	found := false
+	for _, p := range listeners {
+		if p.Port != port || !LocalListener(p) {
+			continue
+		}
+		if !owns(p.PID) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
 
 // DiffListeners 返回 after 中有而 before 中没有的端口（新增监听）。
 // 用于"启动前快照 -> 启动后快照 -> 看本进程树新开了哪些端口"。

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/launcher-sidecar/internal/logbus"
 	"github.com/launcher-sidecar/internal/store"
 )
 
@@ -13,6 +14,14 @@ import (
 func PreferredOpenURL(entryScript, lastURL string, services []*store.AppService) string {
 	if config, err := readStartupReadiness(entryScript); err == nil && config.openURL != "" {
 		return config.openURL
+	}
+	return PreferredServiceURL("", lastURL, services)
+}
+
+// PreferredServiceURL also works with a frozen declaration, without disk I/O.
+func PreferredServiceURL(declared, lastURL string, services []*store.AppService) string {
+	if declared != "" {
+		return declared
 	}
 	var frontend string
 	for _, svc := range services {
@@ -35,7 +44,7 @@ func PreferredOpenURL(entryScript, lastURL string, services []*store.AppService)
 		if u, err := url.Parse(lastURL); err == nil {
 			ip := net.ParseIP(u.Hostname())
 			if strings.EqualFold(u.Hostname(), "localhost") || (ip != nil && ip.IsLoopback()) {
-				lastPort = portFromURLStr(lastURL)
+				lastPort = logbus.PortFromURL(lastURL)
 			}
 		}
 		for _, svc := range services {

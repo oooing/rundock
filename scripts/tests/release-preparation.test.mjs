@@ -62,3 +62,25 @@ test('late saves cannot replace a newer draft in the open form',async()=>{
  await Promise.resolve();await finish();await next
  assert.equal(f.ctx.preparation.value.id,newId)
 })
+
+test('edits made during submission cannot silently change a checked plan',async()=>{
+ for(const phase of ['profile','preparation']) {
+  const f=fixture()
+  Object.assign(f.ctx,{preflight:ref({}),canPublish:ref(true),errorCode:ref(''),createTag:ref(true),hasExternalAction:ref(true),profileBody:()=>({}),releaseErrorMessage:String,bodyRef:ref(null)})
+  f.api.saveReleaseProfile=async()=>{if(phase==='profile') f.ctx.commitMessage.value='changed'}
+  const save=f.api.saveReleasePreparation
+  f.api.saveReleasePreparation=async (...args)=>{
+   const result=await save(...args)
+   if(phase==='preparation') f.ctx.candidateRequest.value.selectedPaths.push('another-file')
+   return result
+  }
+  let attempts=0
+  f.api.createRelease=async()=>{attempts++;return {id:'unexpected'}}
+  moduleFor('submission',f.api).installSubmission(f.ctx)
+  await f.ctx.publish()
+  assert.equal(attempts,0)
+  assert.match(f.ctx.error.value,/发布内容已变化/)
+  assert.equal(f.rows[0].status,'error')
+  assert.equal(f.ctx.publishing.value,false)
+ }
+})

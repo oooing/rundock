@@ -48,7 +48,10 @@ func (s *Service) DraftReleaseNotes(ctx context.Context, appID string, req Notes
 	if err != nil {
 		return nil, err
 	}
-	plan, err := s.freezeExecutionPlan(ctx, appID, pf.RepoRoot, selections)
+	if pf.config == nil {
+		return nil, &Error{Code: "release_config_invalid", Message: "发布配置无效，无法生成更新说明", Preflight: pf}
+	}
+	plan, err := s.planFromConfig(ctx, pf.config, pf.RepoRoot, selections)
 	if err != nil {
 		return nil, err
 	}

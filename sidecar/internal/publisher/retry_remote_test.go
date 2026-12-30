@@ -302,3 +302,122 @@ func TestRetryGitPushHandoffChecksUploadWithoutUserConfirmation(t *testing.T) {
 		t.Fatalf("cloud state: %+v %v", states, err)
 	}
 }
+
+// Simulate a failed durable write between steps. A retry is safe only if
+// queue admission and each checkpoint are durable before continuing.
+func TestRetryRejectsLostCheckpoints(t *testing.T) {
+	for _, phase := range []string{"queued", "running", "succeeded"} {
+		t.Run(phase, func(t *testing.T) {
+			svc, repo, _, run, _, cleanup := newFailedGitRetry(t, 0)
+			defer cleanup()
+			recorder := &retryNetworkRecorder{}
+			svc.runner = recorder
+			if _, err := svc.store.DB().Exec(`CREATE TRIGGER reject_release BEFORE UPDATE ON release_runs
+                WHEN NEW.status='` + phase + `' BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`); err != nil {
+				t.Fatal(err)
+			}
+			accepted, err := svc.Retry(run.ID)
+			if phase == "queued" {
+				if err == nil || accepted != nil || svc.repositoryBusy(repo) {
+					t.Fatal("rejected queue retained a worker or lease")
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			result := waitRelease(t, svc, run.ID)
+			if result.Status != "failed" || (phase != "queued" && result.ErrorCode != "release_state_failed") {
+				t.Fatalf("unexpected final state: %+v", result)
+			}
+			wantPushes := 0
+			if phase == "succeeded" {
+				wantPushes = 1
+			}
+			if len(recorder.pushes) != wantPushes {
+				t.Fatalf("executed an unrecorded push: %v", recorder.pushes)
+			}
+			rows, err := svc.store.ReleaseLogs(run.ID, 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range rows {
+				if strings.Contains(row.Text, "提交与推送完成") {
+					t.Fatal("logged completion before saving")
+				}
+			}
+		})
+	}
+}
+
+func freezeTestDestinations(t *testing.T, svc *Service, repo string, run *store.ReleaseRun, plan *executionPlan) {
+	t.Helper()
+	urls, issue := svc.pushDestinations(context.Background(), repo, "origin")
+	if issue != nil {
+		t.Fatal(issue)
+	}
+	plan.PushDestinationsHash = pushDestinationsHash(urls)
+	frozen, err := plan.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.store.DB().Exec("UPDATE release_runs SET execution_plan_json=? WHERE id=?", string(frozen), run.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryDoesNotPushWhenLocalTargetWorkspaceExpired(t *testing.T) {
+	svc, repo, _, run, plan, cleanup := newFailedGitRetry(t, 0)
+	defer cleanup()
+	plan.CandidateID = "expired"
+	plan.Targets = []planTarget{{ID: "offline", WorkingDir: ".", Selection: store.ReleaseTargetSelection{TargetID: "offline", Publish: true}}}
+	freezeTestDestinations(t, svc, repo, run, plan)
+	recorder := &retryNetworkRecorder{}
+	svc.runner = recorder
+	var issue *Error
+	if _, err := svc.Retry(run.ID); !errors.As(err, &issue) || issue.Code != "candidate_not_found" {
+		t.Fatalf("expired candidate retry: %v", err)
+	}
+	view, err := svc.GetRun(run.ID, 0)
+	if err != nil || view.CanRetry || view.Run.Status != "failed" || len(recorder.reads)+len(recorder.pushes) != 0 {
+		t.Fatalf("expired target attempted a remote update: %+v %v", view, err)
+	}
+}
+
+// The fetch mirror has the release. A dedicated push mirror still needs it.
+func TestRetryUsesActualPushMirror(t *testing.T) {
+	svc, repo, remote, run, plan, cleanup := newFailedGitRetry(t, 0)
+	defer cleanup()
+	mirror := filepath.Join(t.TempDir(), "push-only.git")
+	runGit(t, repo, "clone", "--bare", remote, mirror)
+	runGit(t, repo, "push", "origin", "main")
+	runGit(t, repo, "remote", "set-url", "--push", "origin", remote)
+	runGit(t, repo, "remote", "set-url", "--add", "--push", "origin", mirror)
+	freezeTestDestinations(t, svc, repo, run, plan)
+	recorder := &retryNetworkRecorder{}
+	svc.runner = recorder
+	if _, err := svc.Retry(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	result := waitRelease(t, svc, run.ID)
+	head := strings.TrimSpace(runGit(t, mirror, "rev-parse", "main"))
+	if result.Status != "succeeded" || head != run.CommitSHA || len(recorder.pushes) != 1 || !strings.Contains(recorder.pushes[0], "push-only.git") {
+		t.Fatalf("missing mirror update: status=%s err=%s mirrorUpToDate=%v pushes=%v", result.Status, result.ErrorCode, head == run.CommitSHA, recorder.pushes)
+	}
+}
+
+func TestRetryRejectsPushOnlyRedirect(t *testing.T) {
+	svc, repo, _, run, plan, cleanup := newFailedGitRetry(t, 0)
+	defer cleanup()
+	freezeTestDestinations(t, svc, repo, run, plan)
+	mirror := filepath.Join(t.TempDir(), "other.git")
+	runGit(t, repo, "init", "--bare", mirror)
+	runGit(t, repo, "remote", "set-url", "--push", "origin", mirror)
+	recorder := &retryNetworkRecorder{}
+	svc.runner = recorder
+	if _, err := svc.Retry(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	result := waitRelease(t, svc, run.ID)
+	if result.ErrorCode != "remote_destination_changed" || len(recorder.reads)+len(recorder.pushes) != 0 {
+		t.Fatalf("changed target accessed: %s", result.ErrorCode)
+	}
+}

@@ -26,7 +26,7 @@ try {
   await page.evaluate(()=>{window.fixture.lastUrl='';window.fixture.services[1].webState='unavailable';window.fixture.services[1].webUrl=''})
   await page.getByText('网页暂不可用',{exact:true}).waitFor()
   assert.equal(await page.locator('.svc-url[href]').count(),0)
-  assert.equal(await page.locator('.utility-actions > button').nth(1).isDisabled(),true)
+  assert.equal(await page.getByRole('button', { name: '打开页面', exact: true }).count(), 0)
   assert.deepEqual(errors,[])
-  console.log('PASS: only verified web page is clickable; extension remains running without broken link; unavailable page disables browser entry.')
+  console.log('PASS: only verified web addresses are clickable and the footer has no duplicate open-page button.')
 } finally { await browser?.close(); await server.close() }

@@ -17,11 +17,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/launcher-sidecar/internal/projectpath"
 	"github.com/launcher-sidecar/internal/releaseconfig"
 	"github.com/launcher-sidecar/internal/store"
 )
 
 type releaseCandidate struct {
+	mergeValidation     *mergeValidation
+	modelCache          string
 	scratch             *scratchWorkspace
 	lastUsed            time.Time // guarded by candidatesMu
 	FileModes           map[string]string
@@ -40,9 +43,7 @@ type releaseCandidate struct {
 	TreeHash            string
 	HeadSHA             string
 	Intent              string
-	Selected            []string
-	VersionFiles        map[string][]byte
-	VersionOriginals    map[string][]byte
+	VersionFiles        map[string]bool
 	FrozenRules         []releaseconfig.FileRule
 	FrozenProfiles      []releaseconfig.CheckProfile
 	AutomaticChecks     []CheckResult
@@ -77,154 +78,168 @@ func (s *Service) PrepareCandidate(ctx context.Context, appID string, req Candid
 		return nil, &Error{Code: "invalid_intent", Message: "发布意图必须是保存进度或正式发布"}
 	}
 	req = normalizeCandidateRequest(req, pf)
-	cfg, err := s.releaseConfig.Get(ctx, appID)
-	if err != nil {
-		return nil, &Error{Code: "release_config_invalid", Message: "无法读取发布配置：" + err.Error()}
+	cfg := pf.config
+	if cfg == nil {
+		return nil, &Error{Code: "release_config_invalid", Message: "无法读取发布配置，请检查项目设置", Preflight: pf}
 	}
 	rules := append([]releaseconfig.FileRule{}, cfg.FileRules...)
 	profiles := candidateCheckProfiles(req, pf, cfg)
 	kinds := frozenTargetKinds(cfg, req.SelectedTargets)
-	classifications := classifyChanges(pf.RepoRoot, pf.Changes, rules, req.ManualDecisions)
-	selectedSet := map[string]bool{}
-	for _, path := range selected {
-		selectedSet[path] = true
-	}
+	classifications := applyDecisions(pf.Classifications, req.ManualDecisions)
+	chosen := selectedSet(selected)
 	// This request already supersedes the previous selection. Release its tree
 	// before materializing the replacement, instead of briefly doubling disk use.
 	s.discardSupersededCandidates(appID, pf.RepoRoot)
-	cand, err := s.buildIsolatedCandidate(ctx, appID, pf, selected, req, cfg)
+	var plan *executionPlan
+	if req.SmartSync || (shouldWriteVersions(req) && len(cfg.VersionGroups) > 0) {
+		plan, err = s.planFromConfig(ctx, cfg, pf.RepoRoot, req.SelectedTargets)
+		if err != nil {
+			return nil, err
+		}
+	}
+	groups := plan.candidateVersionGroups(pf)
+	var syncPlan *ReleaseSync
+	if req.SmartSync {
+		syncPlan, err = s.planReleaseSync(ctx, pf, &req, plan, groups)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cand, err := s.buildIsolatedCandidate(ctx, appID, pf, selected, req, groups, syncPlan)
 	if err != nil {
 		return nil, err
 	}
-	cand.AppID = appID
+	kept := false
+	defer func() {
+		if !kept {
+			cand.cleanup()
+		}
+	}()
 	cand.Intent = intent
+	// Consent is scoped to preparing this exact merge, never a release input.
+	req.MergeApproval = ""
 	cand.FrozenRules = rules
+	if cand.mergeValidation != nil {
+		profiles = cand.mergeValidation.profiles
+	} else if syncPlan != nil && syncPlan.Resolution != nil && len(syncPlan.Resolution.Conflicts) != 0 {
+		target, ok := extensionCheckTarget(cfg, req)
+		if !ok || req.SkipChecks {
+			return nil, syncStale()
+		}
+		profiles, err = mergeCheckProfiles(profiles, target)
+		if err != nil {
+			return nil, err
+		}
+	}
 	cand.FrozenProfiles = profiles
 	cand.TargetKinds = kinds
 	cand.Request = req
-	cand.BaseClassifications = cloneView(CandidateView{Classifications: classifications}).Classifications
 	cand.Binding = candidateBinding(req, pf, cfg)
-	cand.FileDigests, err = candidateFileDigests(cand.Work)
+	scan, err := scanCandidate(ctx, cand, chosen, req.SkipChecks)
 	if err != nil {
-		cand.cleanup()
+		return nil, err
+	}
+	cand.Fingerprint, err = candidateFingerprint(cand.HeadSHA, selected, req, cfg, cand.TreeHash, scan)
+	if err != nil {
 		return nil, err
 	}
 	if err = s.validateCandidateBinding(ctx, cand, req); err != nil {
-		cand.cleanup()
 		return nil, err
 	}
-
-	// Opt-out is explicit, request-bound and never represented as a passing check.
-	// Keep the isolated snapshot and all path/version/content binding guarantees.
+	cand.View = CandidateView{ID: cand.ID, Fingerprint: cand.Fingerprint, Intent: intent, Classifications: classifications, SelectedPaths: selected, TreeHash: cand.TreeHash, Sync: syncPlan}
 	if req.SkipChecks {
-		cand.View = CandidateView{ID: cand.ID, Fingerprint: cand.Fingerprint, Status: CheckSkipped, Intent: intent,
-			Classifications: classifications, SelectedPaths: selected, TreeHash: cand.TreeHash,
-			SensitiveFindings: []SensitiveFinding{}, DependencyFindings: []DependencyFinding{},
-			CheckResults: []CheckResult{{ID: "rundock:pre-release", Name: "发布前检查", Status: CheckSkipped, Reason: "用户关闭了本次发布前检查"}},
-			Warnings:     []string{"未检查敏感内容、文件依赖或项目测试"}, ChecksSkipped: true,
-			Accepted: intent == IntentFormal, CanFormal: intent == IntentFormal, CanSaveProgress: true}
+		// Skipping project checks never bypasses the snapshot or content binding.
+		cand.View.Status = CheckSkipped
 		if intent == IntentSaveProgress {
 			cand.View.Status = "ready"
 		}
-		if err := ctx.Err(); err != nil {
-			cand.cleanup()
-			return nil, err
-		}
-		s.storeCandidate(cand)
-		return cloneView(cand.View), nil
+		cand.View.SensitiveFindings = []SensitiveFinding{}
+		cand.View.DependencyFindings = []DependencyFinding{}
+		cand.View.CheckResults = []CheckResult{{ID: "rundock:pre-release", Name: "发布前检查", Status: CheckSkipped, Reason: "用户关闭了本次发布前检查"}}
+		cand.View.Warnings = []string{"未检查敏感内容、文件依赖或项目测试"}
+		cand.View.ChecksSkipped = true
+		cand.View.Accepted = intent == IntentFormal
+		cand.View.CanFormal = cand.View.Accepted
+		cand.View.CanSaveProgress = true
+	} else {
+		cand.applyScan(scan, chosen)
 	}
-	scanPaths, err := listCandidateFiles(cand.Work)
-	if err != nil {
-		cand.cleanup()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	targets, err := readScanTargets(cand.Work, scanPaths)
-	if err != nil {
-		cand.cleanup()
-		return nil, err
-	}
-	findings, err := scanSensitiveContent(targets)
-	if err != nil {
-		cand.cleanup()
-		return nil, err
-	}
-	for _, path := range scanPaths {
-		for _, rule := range rules {
+	view := cloneView(cand.View)
+	s.storeCandidate(cand)
+	kept = true
+	return view, nil
+}
+
+func (cand *releaseCandidate) applyScan(scan *candidateScan, chosen map[string]bool) {
+	view := &cand.View
+	cand.BaseClassifications = cloneView(CandidateView{Classifications: view.Classifications}).Classifications
+	findings := scan.findings
+	for _, path := range scan.paths {
+		for _, rule := range cand.FrozenRules {
 			if rule.Kind == releaseconfig.RuleSensitive && matchFileRule(rule.Pattern, path) {
 				findings = append(findings, SensitiveFinding{Path: path, Kind: "sensitive-rule", Reason: "命中项目敏感规则", Redacted: "[blocked]"})
 				break
 			}
 		}
 	}
-	contentFP := map[string]string{}
-	for _, item := range classifications {
-		contentFP[item.Path] = item.ContentFingerprint
-	}
-	for _, file := range targets {
-		sum := sha256.Sum256(file.Content)
-		contentFP[file.Path] = hex.EncodeToString(sum[:])
-	}
-	findings = filterSensitiveExceptions(findings, req.SensitiveExceptions, contentFP)
-	warnings := []string{}
-	blockingFindings := make([]SensitiveFinding, 0, len(findings))
+	findings = filterSensitiveExceptions(findings, cand.Request.SensitiveExceptions, scan.content)
+	view.Warnings = []string{}
+	view.SensitiveFindings = make([]SensitiveFinding, 0, len(findings))
 	for _, finding := range findings {
 		if finding.Kind == "credential-literal-review" {
-			warnings = append(warnings, fmt.Sprintf("%s:%d · %s", finding.Path, finding.Line, finding.Reason))
+			view.Warnings = append(view.Warnings, fmt.Sprintf("%s:%d · %s", finding.Path, finding.Line, finding.Reason))
 		} else {
-			blockingFindings = append(blockingFindings, finding)
+			view.SensitiveFindings = append(view.SensitiveFindings, finding)
 		}
 	}
-	findings = blockingFindings
-	for i := range classifications {
-		for _, finding := range findings {
-			if finding.Path == classifications[i].Path {
-				classifications[i].Category = CategorySensitive
-				classifications[i].SelectedDefault = false
-				classifications[i].SensitiveKind = finding.Kind
-				classifications[i].Sources = appendUniqueSource(classifications[i].Sources, "scan")
-				classifications[i].Reasons = append(classifications[i].Reasons, finding.Reason+"（已脱敏，不显示密钥原文）")
+	view.markSensitive(true)
+	view.DependencyFindings = missingDependencies(cand.Work, cand.RepoRoot, view.SelectedPaths, view.Classifications, scan.imports)
+	for _, item := range view.Classifications {
+		if item.BaselineKept && !chosen[item.Path] {
+			view.Warnings = append(view.Warnings, item.Path+" 的本次改动未选入，但基线提交中的内容仍在候选版本中")
+		}
+	}
+	reviewOpen := unresolvedReview(view.Classifications, chosen, cand.Request.ManualDecisions)
+	cand.AutomaticChecks = automaticCandidateChecks(view.SensitiveFindings, view.DependencyFindings, len(reviewOpen))
+	view.CheckResults = append(append([]CheckResult{}, cand.AutomaticChecks...), plannedCheckResults(cand.FrozenProfiles, cand.TargetKinds)...)
+	view.CanSaveProgress = len(view.SensitiveFindings) == 0
+	cand.SafetyReady = view.CanSaveProgress && len(reviewOpen) == 0 && !hasBlockingDependency(view.DependencyFindings)
+	view.CanFormal = cand.SafetyReady && applicableChecksReady(view.CheckResults)
+	switch {
+	case cand.Intent == IntentSaveProgress && view.CanSaveProgress:
+		view.Status = "ready"
+	case !cand.SafetyReady:
+		view.Status = "blocked"
+	case !view.CanFormal:
+		view.Status = CheckUnverified
+	default:
+		view.Status = CheckPending
+	}
+}
+
+func (view *CandidateView) markSensitive(explain bool) {
+	if len(view.SensitiveFindings) == 0 {
+		return
+	}
+	byPath := make(map[string]*FileClassification, len(view.Classifications))
+	for i := range view.Classifications {
+		item := &view.Classifications[i]
+		byPath[item.Path] = item
+	}
+	for _, finding := range view.SensitiveFindings {
+		if item := byPath[finding.Path]; item != nil {
+			item.Category = CategorySensitive
+			item.SelectedDefault = false
+			item.SensitiveKind = finding.Kind
+			if explain {
+				item.Sources = appendUniqueSource(item.Sources, "scan")
+				item.Reasons = append(item.Reasons, finding.Reason+"（已脱敏，不显示密钥原文）")
 			}
 		}
 	}
-	deps := findMissingLocalDependencies(cand.Work, pf.RepoRoot, selected, classifications)
-	for _, item := range classifications {
-		if item.BaselineKept && !selectedSet[item.Path] {
-			warnings = append(warnings, item.Path+" 的本次改动未选入，但基线提交中的内容仍在候选版本中")
-		}
-	}
-	reviewOpen := unresolvedReview(classifications, selectedSet, req.ManualDecisions)
-	cand.AutomaticChecks = automaticCandidateChecks(findings, deps, len(reviewOpen))
-	checkResults := append(append([]CheckResult{}, cand.AutomaticChecks...), plannedCheckResults(profiles, kinds)...)
-	status := CheckPending
-	if len(findings) > 0 || len(reviewOpen) > 0 || hasBlockingDependency(deps) {
-		status = "blocked"
-	}
-	canSave := len(findings) == 0
-	canFormal := canSave && len(reviewOpen) == 0 && !hasBlockingDependency(deps) && applicableChecksReady(checkResults)
-	cand.SafetyReady = canSave && len(reviewOpen) == 0 && !hasBlockingDependency(deps)
-	if len(checkResults) == 0 || !applicableChecksReady(checkResults) {
-		canFormal = false
-		if status != "blocked" {
-			status = CheckUnverified
-		}
-	}
-	view := CandidateView{
-		ID: cand.ID, Fingerprint: cand.Fingerprint, Status: status, Intent: intent,
-		Classifications: classifications, SelectedPaths: selected,
-		SensitiveFindings: findings, DependencyFindings: deps, CheckResults: checkResults,
-		Warnings: warnings, CanFormal: canFormal, CanSaveProgress: canSave, Accepted: false,
-		TreeHash: cand.TreeHash,
-	}
-	if intent == IntentSaveProgress && canSave {
-		view.Status = "ready"
-	}
-	cand.View = view
-	if err := ctx.Err(); err != nil {
-		cand.cleanup()
-		return nil, err
-	}
-	s.storeCandidate(cand)
-	return cloneView(view), nil
 }
 
 func (s *Service) GetCandidate(appID, id string) (*CandidateView, error) {
@@ -262,7 +277,7 @@ func (s *Service) CancelCandidate(appID, id string) (*CandidateView, error) {
 	return view, nil
 }
 
-func (s *Service) buildIsolatedCandidate(ctx context.Context, appID string, pf *Preflight, selected []string, req CandidateRequest, cfg *releaseconfig.Config) (*releaseCandidate, error) {
+func (s *Service) buildIsolatedCandidate(ctx context.Context, appID string, pf *Preflight, selected []string, req CandidateRequest, groups []planVersionGroup, syncPlan *ReleaseSync) (*releaseCandidate, error) {
 	workspace, err := newScratch("candidate")
 	if err != nil {
 		return nil, &Error{Code: "candidate_failed", Message: "无法创建隔离候选目录"}
@@ -277,164 +292,139 @@ func (s *Service) buildIsolatedCandidate(ctx context.Context, appID string, pf *
 	work := filepath.Join(dir, "tree")
 	index := filepath.Join(dir, "index")
 	if err := os.MkdirAll(work, 0o755); err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, &Error{Code: "candidate_failed", Message: "无法创建隔离工作目录"}
 	}
 	gitDir, err := resolveGitDir(ctx, pf.RepoRoot)
 	if err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	head, err := gitOutput(ctx, pf.RepoRoot, "rev-parse", "HEAD")
 	if err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, &Error{Code: "candidate_failed", Message: "无法读取当前 HEAD"}
 	}
 	head = strings.TrimSpace(head)
 	if pf.HeadSHA != "" && head != pf.HeadSHA {
-		_ = os.RemoveAll(dir)
 		return nil, &Error{Code: "status_changed", Message: "HEAD 在预检后已变化，请重新检查"}
 	}
-	cand := &releaseCandidate{scratch: workspace, ID: newCandidateID(), AppID: appID, RepoRoot: pf.RepoRoot, GitDir: gitDir, Dir: dir, Index: index, Work: work, HeadSHA: head, Selected: append([]string{}, selected...), VersionFiles: map[string][]byte{}}
-	if err := inspectUnsupportedTree(ctx, pf.RepoRoot); err != nil {
-		cand.cleanup()
-		return nil, err
-	}
+	cand := &releaseCandidate{scratch: workspace, ID: newCandidateID(), AppID: appID, RepoRoot: pf.RepoRoot, GitDir: gitDir, Dir: dir, Index: index, Work: work, HeadSHA: head, VersionFiles: map[string]bool{}}
 	if _, err := isolatedGit(ctx, cand, "read-tree", cand.HeadSHA); err != nil {
-		cand.cleanup()
 		return nil, &Error{Code: "candidate_failed", Message: "无法从当前 HEAD 读取隔离索引"}
 	}
-	if err := materializeCandidate(ctx, cand); err != nil {
-		cand.cleanup()
+	if err := readCandidateTree(ctx, cand, cand.HeadSHA, syncPlan == nil || syncPlan.Behind == 0); err != nil {
 		return nil, err
 	}
 
-	if err := failUnsupportedWorktree(cand.Work); err != nil {
-		cand.cleanup()
-		return nil, err
-	}
 	changeByPath := map[string]FileChange{}
 	for _, change := range pf.Changes {
 		changeByPath[filepath.ToSlash(change.Path)] = change
 	}
-	selectedSet := map[string]bool{}
-	for _, path := range selected {
-		selectedSet[path] = true
-	}
 	for _, path := range selected {
 		change := changeByPath[path]
-		if err := applySelectedChange(cand, pf.RepoRoot, change); err != nil {
-			cand.cleanup()
+		if err := applySelectedChange(ctx, cand, pf.RepoRoot, change); err != nil {
+			return nil, err
+		}
+	}
+	if syncPlan != nil && syncPlan.Behind > 0 {
+		cand.modelCache = filepath.Join(s.store.DataDir(), "merge-model")
+		if err := mergeReleaseTree(ctx, cand, groups, req, syncPlan, pf); err != nil {
+			return nil, err
+		}
+	}
+	if syncPlan != nil && syncPlan.Behind == 0 {
+		for _, path := range selected {
+			if isReleasePage(path) && isExtensionPage(pf, req, path) && !strings.Contains(changeByPath[path].Status, "D") {
+				if err := validateReleasePage(cand.Work, path); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if syncPlan != nil && (len(selected) == 0 || syncPlan.Behind > 0) {
+		if err := syncPlan.checkReleaseContent(ctx, cand, pf.config, len(selected) > 0); err != nil {
 			return nil, err
 		}
 	}
 	if shouldWriteVersions(req) {
-		if err := s.applyPlannedVersions(ctx, cand, pf, req, cfg); err != nil {
-			cand.cleanup()
+		if err := applyPlannedVersions(ctx, cand, pf, req, groups); err != nil {
 			return nil, err
 		}
 	}
-	if err := failUnsupportedWorktree(cand.Work); err != nil {
-		cand.cleanup()
-		return nil, err
-	}
 	tree, err := isolatedGit(ctx, cand, "write-tree")
 	if err != nil {
-		cand.cleanup()
 		return nil, &Error{Code: "candidate_failed", Message: "无法写入候选树"}
 	}
 	cand.TreeHash = strings.TrimSpace(tree)
-	fp, err := candidateFingerprint(cand.HeadSHA, selected, req, cfg, cand)
-	if err != nil {
-		cand.cleanup()
-		return nil, err
-	}
-	cand.Fingerprint = fp
 	keep = true
 	return cand, nil
 }
 
-func applySelectedChange(cand *releaseCandidate, repo string, change FileChange) error {
-	path := filepath.ToSlash(change.Path)
-	if path == "" {
-		return &Error{Code: "invalid_path", Message: "文件路径无效"}
-	}
-	if _, err := secureCandidateRel(path); err != nil {
-		return err
-	}
-	if strings.ContainsAny(change.Status, "D") && change.OldPath == "" {
-		_ = os.Remove(filepath.Join(cand.Work, filepath.FromSlash(path)))
-		if _, err := isolatedGit(context.Background(), cand, "update-index", "--force-remove", "--", path); err != nil {
-			return &Error{Code: "candidate_failed", Message: "无法在候选版本中删除 " + path}
-		}
-		return nil
-	}
-	if change.OldPath != "" {
-		if _, err := secureCandidateRel(change.OldPath); err != nil {
-			return err
-		}
-		_ = os.Remove(filepath.Join(cand.Work, filepath.FromSlash(change.OldPath)))
-		if _, err := isolatedGit(context.Background(), cand, "update-index", "--force-remove", "--", change.OldPath); err != nil {
-			return &Error{Code: "candidate_failed", Message: "无法在候选版本中移除旧路径 " + change.OldPath}
-		}
-	}
-	if err := copyWorktreeFile(repo, cand.Work, path); err != nil {
-		return err
-	}
-	if err := stageCandidateBlob(cand, path); err != nil {
-		return &Error{Code: "candidate_failed", Message: "无法将 " + path + " 加入候选索引"}
-	}
-	return nil
+func (change FileChange) isCopy() bool {
+	return change.OldPath != "" && strings.Contains(change.Status, "C")
 }
 
-func copyWorktreeFile(repo, work, rel string) error {
+func applySelectedChange(ctx context.Context, cand *releaseCandidate, repo string, change FileChange) error {
+	path, err := secureCandidateRel(change.Path)
+	if err != nil {
+		return err
+	}
+	// A copy and a rename both have a source path in git status -z. Only a
+	// rename removes it. Keep the test directory and the isolated index equal.
+	remove := change.OldPath
+	deleted := strings.Contains(change.Status, "D") && remove == ""
+	if deleted {
+		remove = path
+	}
+	if remove != "" && !change.isCopy() {
+		old, err := secureCandidateRel(remove)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(cand.Work, filepath.FromSlash(old))); err != nil && !os.IsNotExist(err) {
+			return &Error{Code: "candidate_failed", Message: "无法在候选目录中移除 " + old}
+		}
+		if _, err := isolatedGit(ctx, cand, "update-index", "--force-remove", "--", old); err != nil {
+			return &Error{Code: "candidate_failed", Message: "无法在候选索引中移除 " + old}
+		}
+		if deleted {
+			return nil
+		}
+	}
+	if err := copyWorktreeFile(ctx, repo, cand.Work, path); err != nil {
+		return err
+	}
+	return stageCandidateBlob(ctx, cand, path)
+}
+
+func copyWorktreeFile(ctx context.Context, repo, work, rel string) error {
 	src, err := secureProjectPath(repo, rel, false)
 	if err != nil {
 		return &Error{Code: "invalid_path", Message: "无法安全读取选中文件：" + rel + "：" + err.Error()}
 	}
-	info, statErr := os.Lstat(src)
-	if statErr != nil {
-		return &Error{Code: "candidate_failed", Message: "无法读取选中文件：" + rel}
+	dest := filepath.Join(work, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return err
 	}
-	if isPathLink(info) {
-		return &Error{Code: "symlink_unsupported", Message: "候选版本不支持符号链接：" + rel}
+	// A selected change can replace a file previously materialized from HEAD.
+	if err := os.Remove(dest); err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	raw, err := os.ReadFile(src)
+	err = readStableSource(ctx, src, func(file *os.File, info os.FileInfo) error {
+		return copySource(ctx, file, info, dest, nil, nil)
+	})
 	if err != nil {
 		return &Error{Code: "candidate_failed", Message: "无法读取选中文件：" + rel}
 	}
-	if isLFSPointer(raw) {
-		return &Error{Code: "lfs_unsupported", Message: "候选版本暂不支持 Git LFS 文件：" + rel}
-	}
-	dest := filepath.Join(work, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return &Error{Code: "candidate_unsupported", Message: "候选不支持特殊文件"}
-	}
-	return os.WriteFile(dest, raw, info.Mode().Perm())
+	return nil
 }
 
-func (s *Service) applyPlannedVersions(ctx context.Context, cand *releaseCandidate, pf *Preflight, req CandidateRequest, cfg *releaseconfig.Config) error {
-	groups := []planVersionGroup{}
-	if cfg != nil && len(cfg.VersionGroups) > 0 {
-		plan, err := s.freezeExecutionPlan(ctx, cand.AppID, pf.RepoRoot, req.SelectedTargets)
-		if err != nil {
-			return err
-		}
-		if plan.usesConfiguredVersionGroups() {
-			groups = plan.VersionGroups
-		}
+func (p *executionPlan) candidateVersionGroups(pf *Preflight) []planVersionGroup {
+	if p.usesConfiguredVersionGroups() {
+		return p.VersionGroups
 	}
-	if len(groups) == 0 {
-		version := plannedVersion(req, pf, "", 1)
-		files := legacyVersionFiles(pf.VersionFiles)
-		if version == "" || len(files) == 0 {
-			return nil
-		}
-		return writeCandidateVersionFiles(cand, files, version)
-	}
+	return []planVersionGroup{{ID: "repository", VersionFiles: legacyVersionFiles(pf.VersionFiles)}}
+}
+
+func applyPlannedVersions(ctx context.Context, cand *releaseCandidate, pf *Preflight, req CandidateRequest, groups []planVersionGroup) error {
 	requested := map[string]string{}
 	for _, item := range req.Versions {
 		requested[item.VersionGroupID] = item.TargetVersion
@@ -450,7 +440,7 @@ func (s *Service) applyPlannedVersions(ctx context.Context, cand *releaseCandida
 		if version == "" {
 			continue
 		}
-		if err := writeCandidateVersionFiles(cand, group.VersionFiles, version); err != nil {
+		if err := writeCandidateVersionFiles(ctx, cand, group.VersionFiles, version); err != nil {
 			return err
 		}
 	}
@@ -480,10 +470,7 @@ func plannedVersion(req CandidateRequest, pf *Preflight, groupID string, groupCo
 	return ""
 }
 
-func writeCandidateVersionFiles(cand *releaseCandidate, files []releaseconfig.VersionFile, version string) error {
-	if cand.VersionOriginals == nil {
-		cand.VersionOriginals = map[string][]byte{}
-	}
+func writeCandidateVersionFiles(ctx context.Context, cand *releaseCandidate, files []releaseconfig.VersionFile, version string) error {
 	originals := map[string][]byte{}
 	for _, file := range files {
 		abs, err := secureProjectPath(cand.Work, file.Path, false)
@@ -495,7 +482,6 @@ func writeCandidateVersionFiles(cand *releaseCandidate, files []releaseconfig.Ve
 			return &Error{Code: "version_file_invalid", Message: "候选版本中缺少版本文件：" + file.Path}
 		}
 		originals[abs] = raw
-		cand.VersionOriginals[filepath.ToSlash(file.Path)] = append([]byte(nil), raw...)
 	}
 	for _, file := range files {
 		abs := filepath.Join(cand.Work, filepath.FromSlash(file.Path))
@@ -503,13 +489,16 @@ func writeCandidateVersionFiles(cand *releaseCandidate, files []releaseconfig.Ve
 		if err != nil {
 			return err
 		}
+		if err := checkVersionEdit(file, originals[abs], after, version); err != nil {
+			return err
+		}
 		if err := os.WriteFile(abs, after, 0o644); err != nil {
 			return err
 		}
-		if err := stageCandidateBlob(cand, file.Path); err != nil {
+		if err := stageCandidateBlob(ctx, cand, file.Path); err != nil {
 			return &Error{Code: "candidate_failed", Message: "无法将计划版本文件加入候选：" + file.Path}
 		}
-		cand.VersionFiles[filepath.ToSlash(file.Path)] = after
+		cand.VersionFiles[filepath.ToSlash(file.Path)] = true
 	}
 	return nil
 }
@@ -527,74 +516,22 @@ func shouldWriteVersions(req CandidateRequest) bool {
 	return true
 }
 
-func inspectUnsupportedTree(ctx context.Context, repo string) error {
-	cmd := exec.CommandContext(ctx, "git", "-C", repo, "ls-tree", "-r", "-z", "HEAD")
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	raw, err := cmd.Output()
-	if err != nil {
-		return &Error{Code: "candidate_failed", Message: "无法检查 HEAD 树中的子模块或符号链接"}
-	}
-	for _, rec := range bytes.Split(raw, []byte{0}) {
-		if len(rec) == 0 {
-			continue
-		}
-		line := string(rec)
-		if strings.HasPrefix(line, "160000 ") {
-			return &Error{Code: "submodule_unsupported", Message: "候选版本暂不支持 Git 子模块，已停止以免生成残缺副本"}
-		}
-		if strings.HasPrefix(line, "120000 ") {
-			return &Error{Code: "symlink_unsupported", Message: "候选版本暂不支持符号链接，已停止以免生成残缺副本"}
-		}
-	}
-	return nil
-}
-
-func failUnsupportedWorktree(work string) error {
-	return filepath.WalkDir(work, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(work, path)
-		rel = filepath.ToSlash(rel)
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-			return fs.SkipDir
-		}
-		info, statErr := d.Info()
-		if statErr != nil {
-			return statErr
-		}
-		if isPathLink(info) {
-			return &Error{Code: "symlink_unsupported", Message: "候选版本暂不支持符号链接：" + rel}
-		}
-		if d.IsDir() {
-			return nil
-		}
-		raw, readErr := os.ReadFile(path)
-		if readErr == nil && isLFSPointer(raw) {
-			return &Error{Code: "lfs_unsupported", Message: "候选版本暂不支持 Git LFS 文件：" + rel}
-		}
-		return nil
-	})
-}
+const lfsHeader = "version https://git-lfs.github.com/spec/v1\n"
 
 func isLFSPointer(raw []byte) bool {
-	return bytes.HasPrefix(raw, []byte("version https://git-lfs.github.com/spec/v1\n"))
+	return bytes.HasPrefix(raw, []byte(lfsHeader))
 }
 
 func secureCandidateRel(rel string) (string, error) {
 	rel = filepath.ToSlash(rel)
-	if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, ":") {
+	if !filepath.IsLocal(filepath.FromSlash(rel)) || strings.Contains(rel, ":") {
 		return "", &Error{Code: "invalid_path", Message: "路径无效"}
 	}
-	clean := filepath.ToSlash(pathClean(rel))
-	if clean == ".." || strings.HasPrefix(clean, "../") {
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+	if clean == "." || clean != rel {
 		return "", &Error{Code: "invalid_path", Message: "路径不能跳出候选目录：" + rel}
 	}
 	return clean, nil
-}
-
-func pathClean(rel string) string {
-	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
 }
 
 func resolveGitDir(ctx context.Context, repo string) (string, error) {
@@ -639,16 +576,29 @@ func isolatedGit(ctx context.Context, cand *releaseCandidate, args ...string) (s
 	return out, err
 }
 
-func listCandidateFiles(work string) ([]string, error) {
+func listCandidateFiles(ctx context.Context, work string) ([]string, error) {
 	out := []string{}
 	err := filepath.WalkDir(work, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(work, path)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(work, path)
+		if err != nil {
+			return err
+		}
 		rel = filepath.ToSlash(rel)
 		if rel == "." {
 			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if projectpath.IsLink(info) {
+			return &Error{Code: "symlink_unsupported", Message: "候选版本暂不支持符号链接：" + rel}
 		}
 		if d.IsDir() {
 			if rel == ".git" {
@@ -663,8 +613,8 @@ func listCandidateFiles(work string) ([]string, error) {
 	return out, err
 }
 
-func candidateFingerprint(head string, selected []string, req CandidateRequest, cfg *releaseconfig.Config, cand *releaseCandidate) (string, error) {
-	parts := []string{head, cand.TreeHash, strings.Join(append([]string{}, selected...), "\x00")}
+func candidateFingerprint(head string, selected []string, req CandidateRequest, cfg *releaseconfig.Config, tree string, scan *candidateScan) (string, error) {
+	parts := []string{head, tree, strings.Join(selected, "\x00")}
 	if cfg != nil {
 		raw, err := json.Marshal(struct {
 			Rules    []releaseconfig.FileRule     `json:"rules"`
@@ -686,42 +636,17 @@ func candidateFingerprint(head string, selected []string, req CandidateRequest, 
 		CreateTag     *bool
 		PushRemote    *bool
 		Versions      []ReleaseVersionInput
-		Targets       []storeReleaseTarget
-	}{req.SkipChecks, req.Intent, req.VersionMode, req.BuildMode, req.TargetVersion, req.CreateTag, req.PushRemote, req.Versions, toStoreTargets(req.SelectedTargets)})
+		Targets       []store.ReleaseTargetSelection
+	}{req.SkipChecks, req.Intent, req.VersionMode, req.BuildMode, req.TargetVersion, req.CreateTag, req.PushRemote, req.Versions, append([]store.ReleaseTargetSelection{}, req.SelectedTargets...)})
 	if err != nil {
 		return "", err
 	}
 	parts = append(parts, string(plan))
-	files, err := listCandidateFiles(cand.Work)
-	if err != nil {
-		return "", err
-	}
-	for _, rel := range files {
-		raw, err := os.ReadFile(filepath.Join(cand.Work, filepath.FromSlash(rel)))
-		if err != nil {
-			return "", err
-		}
-		sum := sha256.Sum256(raw)
-		parts = append(parts, rel, hex.EncodeToString(sum[:]))
+	for _, rel := range scan.paths {
+		parts = append(parts, rel, scan.content[rel])
 	}
 	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(h[:]), nil
-}
-
-type storeReleaseTarget struct {
-	TargetID string `json:"targetId"`
-	Build    bool   `json:"build"`
-	Package  bool   `json:"package"`
-	Publish  bool   `json:"publish"`
-	Deploy   bool   `json:"deploy"`
-}
-
-func toStoreTargets(items []store.ReleaseTargetSelection) []storeReleaseTarget {
-	out := make([]storeReleaseTarget, 0, len(items))
-	for _, item := range items {
-		out = append(out, storeReleaseTarget{TargetID: item.TargetID, Build: item.Build, Package: item.Package, Publish: item.Publish, Deploy: item.Deploy})
-	}
-	return out
 }
 
 func newCandidateID() string {
@@ -749,7 +674,7 @@ func (c *releaseCandidate) cleanup() {
 	if err != nil {
 		return
 	}
-	if isPathLink(info) {
+	if projectpath.IsLink(info) {
 		_ = os.Remove(abs)
 		return
 	}
@@ -864,86 +789,62 @@ func plannedCheckResults(profiles []releaseconfig.CheckProfile, targetKinds []st
 	return out
 }
 
-func (s *Service) ensureReleaseCandidate(ctx context.Context, appID string, req CreateRequest, selected []string, intent string) (*CandidateView, error) {
-	if id := strings.TrimSpace(req.CandidateID); id != "" {
-		cand := s.lookupCandidate(id)
-		if cand == nil || cand.AppID != appID {
-			return nil, &Error{Code: "candidate_not_found", Message: "候选版本不存在或已失效"}
-		}
-		if cand.Intent != intent {
-			return nil, &Error{Code: "candidate_stale", Message: "本次目的已改变，请重新创建候选版本"}
-		}
-		if err := s.validateCandidateBinding(ctx, cand, candidateRequestFromCreate(req, intent)); err != nil {
-			return nil, err
-		}
-	}
-	if intent == IntentFormal {
-		id := strings.TrimSpace(req.CandidateID)
-		if id == "" {
-			return nil, &Error{Code: "check_required", Message: "正式发布必须先构建并验收候选版本，不能省略候选标识或在发布时自动执行检查"}
-		}
-		cand := s.lookupCandidate(id)
-		if cand == nil || cand.AppID != appID {
-			return nil, &Error{Code: "candidate_not_found", Message: "正式发布必须使用已验收的候选版本"}
-		}
-		cand.mu.Lock()
-		view := cloneView(cand.View)
-		tree := cand.TreeHash
-		fp := cand.Fingerprint
-		head := cand.HeadSHA
-		cand.mu.Unlock()
-		if !candidateReleaseReady(view, req.SkipChecks) {
-			return nil, &Error{Code: "candidate_not_accepted", Message: "正式发布必须使用已检查通过的验收候选"}
-		}
-		if fp == "" || tree == "" {
-			return nil, &Error{Code: "candidate_not_accepted", Message: "候选版本指纹缺失"}
-		}
-		currentHead, err := gitOutput(ctx, cand.RepoRoot, "rev-parse", "HEAD")
-		if err != nil || strings.TrimSpace(currentHead) != head {
-			return nil, &Error{Code: "candidate_stale", Message: "基线 HEAD 已变化，请重新构建候选版本"}
-		}
-		liveTree, err := isolatedGit(ctx, cand, "write-tree")
-		if err != nil || strings.TrimSpace(liveTree) != tree {
-			return nil, &Error{Code: "candidate_stale", Message: "候选树与验收内容不一致，请重新检查"}
-		}
-		return view, nil
-	}
-	if id := strings.TrimSpace(req.CandidateID); id != "" {
-		if cand := s.lookupCandidate(id); cand != nil && cand.AppID == appID {
-			cand.mu.Lock()
-			defer cand.mu.Unlock()
-			if cand.View.Status != "ready" || !cand.View.CanSaveProgress {
-				return nil, &Error{Code: "candidate_not_accepted", Message: "候选尚未就绪或已取消，请重新检查"}
-			}
-			return cloneView(cand.View), nil
-		}
-	}
-	return s.PrepareCandidate(ctx, appID, CandidateRequest{
-		StatusFingerprint: req.StatusFingerprint, SelectedPaths: selected, ManualDecisions: req.ManualDecisions,
-		Intent: intent, TargetVersion: req.TargetVersion, Versions: req.Versions, VersionMode: req.VersionMode,
-		CreateTag: req.CreateTag, PushRemote: req.PushRemote, BuildMode: req.BuildMode, SelectedTargets: req.SelectedTargets,
-		SensitiveExceptions: req.SensitiveExceptions, SkipChecks: req.SkipChecks,
-	})
-}
-
-func (s *Service) verifyAcceptedCandidate(ctx context.Context, run *store.ReleaseRun, plan *executionPlan, pf *Preflight, selected []string) error {
-	if plan == nil || strings.TrimSpace(plan.CandidateID) == "" {
-		return &Error{Code: "candidate_not_accepted", Message: "缺少已验收候选，不能提交"}
-	}
-	cand := s.lookupCandidate(plan.CandidateID)
-	if cand == nil {
-		return &Error{Code: "candidate_not_found", Message: "验收候选已失效，请重新检查后再发布"}
+func (s *Service) ensureReleaseCandidate(ctx context.Context, appID string, req CreateRequest, selected []string, intent string, pf *Preflight) (*CandidateView, error) {
+	cand := s.lookupCandidate(req.CandidateID)
+	if cand == nil || cand.AppID != appID {
+		return nil, &Error{Code: "candidate_not_found", Message: "候选版本不存在或已失效"}
 	}
 	cand.mu.Lock()
 	defer cand.mu.Unlock()
+	if cand.Intent != intent {
+		return nil, &Error{Code: "candidate_stale", Message: "本次目的已改变，请重新创建候选版本"}
+	}
+	request := candidateRequestFromCreate(req, intent)
+	if !samePath(cand.RepoRoot, pf.RepoRoot) || (pf.config != nil && candidateBinding(request, pf, pf.config) != cand.Binding) {
+		return nil, &Error{Code: "candidate_stale", Message: "发布配置已变化，请重新检查候选版本"}
+	}
+	if err := s.validateCandidateBinding(ctx, cand, request); err != nil {
+		return nil, err
+	}
+	view := &cand.View
+	if len(view.SensitiveFindings) > 0 {
+		return nil, &Error{Code: "sensitive_content", Message: "候选版本含有高可信敏感内容，已脱敏阻断，不能提交或发布"}
+	}
+	if intent == IntentFormal && hasBlockingDependency(view.DependencyFindings) {
+		return nil, &Error{Code: "missing_dependency", Message: "候选版本缺少确定的配套文件，或引用了不能自动加入的本地/敏感内容"}
+	}
+	if intent == IntentFormal && !candidateReleaseReady(view, req.SkipChecks) {
+		if unresolved := unresolvedReview(view.Classifications, selectedSet(selected), req.ManualDecisions); len(unresolved) > 0 {
+			return nil, &Error{Code: "review_required", Message: "存在需要确认的文件，正式发布前请记录纳入或排除决定"}
+		}
+		if view.MutationDetected {
+			return nil, &Error{Code: "check_changed_tree", Message: "检查命令修改了候选源内容，必须重新验证"}
+		}
+		if view.Status == CheckFailed {
+			return nil, &Error{Code: "checks_failed", Message: "必需检查失败，不能正式发布"}
+		}
+		if view.Status == CheckUnverified || view.Status == CheckCancelled || view.Status == CheckPending {
+			return nil, &Error{Code: "checks_unverified", Message: "候选版本尚未通过内容绑定检查，不能正式发布"}
+		}
+		return nil, &Error{Code: "candidate_not_accepted", Message: "正式发布必须使用已验收且内容未变化的候选版本"}
+	}
+	if intent == IntentSaveProgress && (view.Status != "ready" || !view.CanSaveProgress) {
+		return nil, &Error{Code: "candidate_not_accepted", Message: "候选尚未就绪或已取消，请重新检查"}
+	}
+	if cand.Fingerprint == "" || cand.TreeHash == "" {
+		return nil, &Error{Code: "candidate_not_accepted", Message: "候选版本指纹缺失"}
+	}
+	return cloneView(*view), nil
+}
+
+// Hold cand.mu from this check until the final index replacement. A concurrent
+// cancellation must not slip between validation and the Git transaction.
+func (cand *releaseCandidate) verifyPlan(plan *executionPlan) error {
 	if cand.Intent != plan.Intent {
 		return &Error{Code: "candidate_stale", Message: "发布意图已变化"}
 	}
 	if plan.Intent == IntentSaveProgress && (cand.View.Status != "ready" || !cand.View.CanSaveProgress) {
 		return &Error{Code: "candidate_not_accepted", Message: "进度候选已取消或不可保存"}
-	}
-	if err := s.validateCandidateBinding(ctx, cand, cand.Request); err != nil {
-		return err
 	}
 	if plan.Intent == IntentFormal && !candidateReleaseReady(&cand.View, plan.SkipChecks) {
 		return &Error{Code: "candidate_not_accepted", Message: "正式发布必须使用已检查通过的验收候选"}
@@ -951,33 +852,19 @@ func (s *Service) verifyAcceptedCandidate(ctx context.Context, run *store.Releas
 	if plan.CandidateFingerprint != "" && cand.Fingerprint != plan.CandidateFingerprint {
 		return &Error{Code: "candidate_stale", Message: "候选版本与当前内容不一致，请重新检查"}
 	}
-	tree, err := isolatedGit(ctx, cand, "write-tree")
-	if err != nil {
-		return &Error{Code: "candidate_stale", Message: "无法读取验收候选树"}
-	}
-	if plan.CandidateTreeHash != "" && strings.TrimSpace(tree) != plan.CandidateTreeHash {
+	if plan.CandidateTreeHash != "" && cand.TreeHash != plan.CandidateTreeHash {
 		return &Error{Code: "candidate_stale", Message: "候选树已变化，不能提交未再验证的内容"}
 	}
-	_ = selected
-	_ = pf
-	_ = run
 	return nil
 }
 
 func candidateReleaseReady(view *CandidateView, skip bool) bool {
-	return view.Accepted && view.ChecksSkipped == skip && ((!skip && view.Status == CheckPassed) || (skip && view.Status == CheckSkipped))
-}
-
-func changeStatus(pf *Preflight, path string) string {
-	if pf == nil {
-		return ""
-	}
-	for _, change := range pf.Changes {
-		if change.Path == path {
-			return change.Status
+	if view.Sync != nil && view.Sync.Resolution != nil && len(view.Sync.Resolution.Conflicts) != 0 {
+		if skip || !resolutionChecksPassed(view.Sync.Resolution, view.CheckResults) {
+			return false
 		}
 	}
-	return ""
+	return view.Accepted && view.ChecksSkipped == skip && ((!skip && view.Status == CheckPassed) || (skip && view.Status == CheckSkipped))
 }
 
 func selectedSet(paths []string) map[string]bool {

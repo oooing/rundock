@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/launcher-sidecar/internal/store"
 )
@@ -18,16 +19,30 @@ func (s *Service) commitAcceptedCandidate(ctx context.Context, run *store.Releas
 	}
 	cand.mu.Lock()
 	defer cand.mu.Unlock()
+	if cand.AppID != run.AppID || !samePath(cand.RepoRoot, run.RepoRoot) {
+		return "", &Error{Code: "candidate_stale", Message: "候选版本与当前项目不一致"}
+	}
+	if err := cand.verifyPlan(plan); err != nil {
+		return "", err
+	}
 	index := filepath.Join(cand.GitDir, "index")
 	lock, err := os.OpenFile(index+".lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return "", &Error{Code: "index_busy", Message: "Git 暂存区正在使用，请稍后重新检查"}
 	}
-	defer func() { lock.Close(); os.Remove(index + ".lock") }()
-	if err := validateCandidateIndex(ctx, run.RepoRoot); err != nil {
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		lock.Close()
 		return "", err
 	}
-	if err := s.validateCandidateBinding(ctx, cand, cand.Request); err != nil {
+	// After a successful rename Git can immediately create a different lock.
+	defer func() {
+		lock.Close()
+		if current, err := os.Lstat(index + ".lock"); err == nil && os.SameFile(current, lockInfo) {
+			os.Remove(index + ".lock")
+		}
+	}()
+	if err := validateCandidateIndex(ctx, run.RepoRoot); err != nil {
 		return "", err
 	}
 	if _, err := gitOutput(ctx, run.RepoRoot, "diff", "--cached", "--quiet", "--ita-visible-in-index", cand.HeadSHA, "--"); err != nil {
@@ -37,8 +52,22 @@ func (s *Service) commitAcceptedCandidate(ctx context.Context, run *store.Releas
 	if err != nil || branch != "refs/heads/"+pf.Branch {
 		return "", &Error{Code: "status_changed", Message: "当前分支已变化，请重新检查"}
 	}
-	if err := validateCandidateBytes(cand); err != nil {
+	if err := s.validateCandidateBinding(ctx, cand, cand.Request); err != nil {
 		return "", err
+	}
+	if snapshot := cand.View.Sync; snapshot != nil && snapshot.Behind > 0 {
+		// Moving HEAD or installing the merged index here would turn every
+		// remote-only edit into an apparent local rollback. Push the frozen
+		// commit by SHA, retaining both parents only for diverged histories.
+		args := []string{"commit-tree", cand.TreeHash, "-p", snapshot.RemoteHead}
+		if snapshot.Ahead > 0 {
+			args = append(args, "-p", cand.HeadSHA)
+		}
+		sha, err := isolatedGit(ctx, cand, append(args, "-m", message)...)
+		if err != nil || !validObjectID(sha) {
+			return "", &Error{Code: "commit_failed", Message: "无法创建隔离发布提交，请检查 Git 身份和仓库权限。"}
+		}
+		return sha, nil
 	}
 	raw, err := os.ReadFile(cand.Index)
 	if err != nil {
@@ -71,7 +100,9 @@ func (s *Service) commitAcceptedCandidate(ctx context.Context, run *store.Releas
 	}
 	if err = os.Rename(index+".lock", index); err != nil {
 		// Only roll back our own ref update. Never reset an independently advanced ref.
-		_, rollbackErr := s.git(ctx, run.RepoRoot, "update-ref", branch, cand.HeadSHA, sha)
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, rollbackErr := s.git(rollbackCtx, run.RepoRoot, "update-ref", branch, cand.HeadSHA, sha)
 		if rollbackErr != nil {
 			run.CommitSHA = sha
 			return sha, &Error{Code: "index_sync_failed", Message: "提交已创建，但暂存区同步失败；请检查 Git 状态后再继续"}

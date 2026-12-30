@@ -2,12 +2,9 @@ package publisher
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"github.com/launcher-sidecar/internal/diagnostics"
 	"github.com/launcher-sidecar/internal/releaseconfig"
 	"github.com/launcher-sidecar/internal/store"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -20,15 +17,15 @@ func (s *Service) worktreeSnapshot(ctx context.Context, repo string) (worktreeSn
 	if err != nil {
 		return nil, err
 	}
-	out := worktreeSnapshot{}
-	for _, change := range parseChanges(raw) {
+	changes := parseChanges(raw)
+	hashes, err := fileHashesContext(ctx, repo, changes, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make(worktreeSnapshot, len(changes))
+	for _, change := range changes {
 		path := filepath.ToSlash(change.Path)
-		hash := "<missing>"
-		if data, readErr := os.ReadFile(filepath.Join(repo, filepath.FromSlash(path))); readErr == nil {
-			sum := sha256.Sum256(data)
-			hash = hex.EncodeToString(sum[:])
-		}
-		out[path] = worktreeEntry{Status: change.Status, Tracked: change.Tracked, Hash: hash}
+		out[path] = worktreeEntry{Status: change.Status, Tracked: change.Tracked, Hash: hashes[path]}
 	}
 	return out, nil
 }
@@ -41,6 +38,7 @@ func verifyBuildSideEffects(before, after worktreeSnapshot, allowedPatterns []st
 	for path := range after {
 		keys[path] = true
 	}
+	allowed := compileArtifacts(allowedPatterns)
 	unsafe := []string{}
 	for path := range keys {
 		oldEntry, oldOK := before[path]
@@ -49,7 +47,7 @@ func verifyBuildSideEffects(before, after worktreeSnapshot, allowedPatterns []st
 			continue
 		}
 		tracked := (oldOK && oldEntry.Tracked) || (newOK && newEntry.Tracked)
-		if !tracked && matchesAnyArtifact(path, allowedPatterns) {
+		if !tracked && allowed.matches(path) {
 			continue
 		}
 		unsafe = append(unsafe, path)
@@ -97,6 +95,25 @@ func (s *Service) executeTargetPhase(ctx context.Context, run *store.ReleaseRun,
 	return s.executeTargetPhaseInternal(ctx, run, plan, postPush, false)
 }
 
+// A cloud-only handoff consumes the frozen ref and survives a sidecar restart.
+func (p *executionPlan) needsCandidate(postPush bool) bool {
+	return len(p.Targets) > 0 && p.CandidateID != "" && !(postPush && p.cloudOnly())
+}
+
+func (s *Service) targetCandidate(ctx context.Context, plan *executionPlan, postPush bool) (*releaseCandidate, *Error) {
+	if !plan.needsCandidate(postPush) {
+		return nil, nil
+	}
+	candidate := s.lookupCandidate(plan.CandidateID)
+	if candidate == nil {
+		return nil, &Error{Code: "candidate_not_found", Message: "隔离候选已失效，请重新检查后开始新发布"}
+	}
+	if err := validateCandidateBytes(ctx, candidate); err != nil {
+		return nil, &Error{Code: "candidate_stale", Message: err.Error()}
+	}
+	return candidate, nil
+}
+
 func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.ReleaseRun, plan *executionPlan, postPush, checksOnly bool) error {
 	if len(plan.Targets) == 0 {
 		return nil
@@ -105,21 +122,13 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 		return nil
 	}
 	executionRoot := run.RepoRoot
-	var candidate *releaseCandidate
-	// Cloud handoff consumes only the frozen Git commit and Tag. Its retry must
-	// survive candidate eviction or a sidecar restart.
-	if plan.CandidateID != "" && !(postPush && plan.cloudOnly()) {
-		candidate = s.lookupCandidate(plan.CandidateID)
-		if candidate == nil {
-			return &targetExecutionError{Stage: "target_build", Code: "candidate_not_found", Message: "隔离候选已失效，请重新检查后开始新发布"}
-		}
-		if err := validateCandidateBytes(candidate); err != nil {
-			return &targetExecutionError{Stage: "target_build", Code: "candidate_stale", Message: err.Error()}
-		}
+	candidate, problem := s.targetCandidate(ctx, plan, postPush)
+	if problem != nil {
+		return &targetExecutionError{Stage: "target_build", Code: problem.Code, Message: problem.Message}
+	}
+	if candidate != nil {
 		executionRoot = candidate.Work
 	}
-	artifactRun := *run
-	artifactRun.RepoRoot = executionRoot
 	headStage := "target_build"
 	if checksOnly {
 		headStage = "target_check"
@@ -144,10 +153,9 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 		return &targetExecutionError{Stage: "target_check", Code: "git_status_failed", Message: "无法检查构建前的工作区状态"}
 	}
 	for _, target := range plan.Targets {
+		artifactRun := plan.targetRun(run, target)
+		artifactRun.RepoRoot = executionRoot
 		targetRun := state[target.ID]
-		if version, ok := plan.releaseVersionForGroup(target.VersionGroup); ok {
-			artifactRun.TargetVersion, artifactRun.TagName = version.TargetVersion, version.TagName
-		}
 		if postPush && target.Delivery != nil && target.Selection.Publish {
 			continue
 		}
@@ -159,8 +167,13 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 				continue
 			}
 			if !postPush {
-				_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "waiting", "waiting_publish", "", "", true, false)
+				if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "waiting", "waiting_publish", "", "", true, false); err != nil {
+					return err
+				}
 				continue
+			}
+			if err := s.store.UpdateReleaseRun(run.ID, "running", "target_publish", run.CommitSHA, "", "", false); err != nil {
+				return err
 			}
 			if strings.HasPrefix(target.Steps.Publish, "workflow-dispatch:") {
 				if err := s.dispatchCloudTarget(ctx, run, plan, target, targetRun); err != nil {
@@ -171,14 +184,14 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 					return &targetExecutionError{Stage: "target_publish", Code: code, Message: err.Error(), TargetID: target.ID}
 				}
 			}
-			_ = s.store.UpdateReleaseRun(run.ID, "running", "target_publish", run.CommitSHA, "", "", false)
-			_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", "publish", "", "", true, false)
 			s.log(run.ID, "event", target.Name+"：代码已推送；云端执行结果尚未确认")
 			if err := s.store.MarkReleaseTargetStepDone(run.ID, target.ID, "publish"); err != nil {
 				return err
 			}
 			targetRun.PublishDone = true
-			_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "handed_off", "cloud_pending", "", "", true, true)
+			if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "handed_off", "cloud_pending", "", "", true, true); err != nil {
+				return err
+			}
 			continue
 		}
 		workingDir, err := secureProjectPath(executionRoot, target.WorkingDir, true)
@@ -190,14 +203,18 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 		for _, step := range steps {
 			stage := "target_" + step.name
 			if postPush && (step.name == "publish" || step.name == "deploy") {
-				if err := s.verifyFrozenTargetArtifacts(&artifactRun, target); err != nil {
+				if err := s.verifyFrozenTargetArtifacts(ctx, &artifactRun, target); err != nil {
 					message := target.Name + " 的构建产物已变化：" + err.Error()
 					_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "failed", step.name, "artifact_changed", message, true, true)
 					return &targetExecutionError{Stage: stage, Code: "artifact_changed", Message: message, TargetID: target.ID}
 				}
 			}
-			_ = s.store.UpdateReleaseRun(run.ID, "running", stage, run.CommitSHA, "", "", false)
-			_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", step.name, "", "", true, false)
+			if err := s.store.UpdateReleaseRun(run.ID, "running", stage, run.CommitSHA, "", "", false); err != nil {
+				return err
+			}
+			if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", step.name, "", "", true, false); err != nil {
+				return err
+			}
 			s.log(run.ID, "event", target.Name+"："+stageText(stage))
 			command := expandTargetCommand(step.command, run, plan, target)
 			stepStarted := time.Now()
@@ -229,7 +246,7 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 				return failStep(code, message)
 			}
 			if candidate != nil {
-				if err := validateCandidateBytes(candidate); err != nil {
+				if err := validateCandidateBytes(ctx, candidate); err != nil {
 					return stopForSourceChange("build_changed_tree", "生成使用的源码副本有变动，发布已停止。请返回检查，重新核对文件后再生成。")
 				}
 			}
@@ -244,10 +261,7 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 			}
 			var allowed []string
 			if candidate == nil {
-				allowed = targetArtifactPatterns(target)
-				for i := range allowed {
-					allowed[i] = expandTargetCommand(allowed[i], run, plan, target)
-				}
+				allowed = expandedArtifactPatterns(run, plan, target)
 			}
 			if ok, changed := verifyBuildSideEffects(baseline, after, allowed); !ok {
 				return stopForSourceChange("build_changed_tree", worktreeChangedMessage(changed))
@@ -262,11 +276,13 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 			markTargetStepDone(targetRun, step.name)
 		}
 		if checksOnly {
-			_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "waiting", "checked", "", "", true, false)
+			if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "waiting", "checked", "", "", true, false); err != nil {
+				return err
+			}
 			continue
 		}
 		if !postPush {
-			if err := s.captureTargetArtifacts(&artifactRun, target, workingDir); err != nil {
+			if err := s.captureTargetArtifacts(ctx, &artifactRun, target, workingDir); err != nil {
 				_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "failed", "artifacts", "artifact_scan_failed", err.Error(), true, true)
 				artifactStage := "target_build"
 				if target.Selection.Package {
@@ -275,12 +291,14 @@ func (s *Service) executeTargetPhaseInternal(ctx context.Context, run *store.Rel
 				return &targetExecutionError{Stage: artifactStage, Code: "artifact_scan_failed", Message: err.Error(), TargetID: target.ID}
 			}
 			if target.Selection.Publish || target.Selection.Deploy {
-				_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "waiting", "waiting_publish", "", "", true, false)
-			} else {
-				_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "succeeded", "completed", "", "", true, true)
+				if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "waiting", "waiting_publish", "", "", true, false); err != nil {
+					return err
+				}
+				continue
 			}
-		} else {
-			_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "succeeded", "completed", "", "", true, true)
+		}
+		if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "succeeded", "completed", "", "", true, true); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -293,15 +311,12 @@ type targetStep struct {
 
 func targetStepsForPhase(target planTarget, state *store.ReleaseTargetRun, postPush, checksOnly bool) []targetStep {
 	steps := []targetStep{}
-	if checksOnly {
+	if !postPush || checksOnly {
 		if target.Steps.Check != "" && !state.CheckDone {
 			steps = append(steps, targetStep{"check", target.Steps.Check})
 		}
-		return steps
-	}
-	if !postPush {
-		if target.Steps.Check != "" && !state.CheckDone {
-			steps = append(steps, targetStep{"check", target.Steps.Check})
+		if checksOnly {
+			return steps
 		}
 		if target.Selection.Build && !state.BuildDone {
 			steps = append(steps, targetStep{"build", target.Steps.Build})
@@ -336,38 +351,75 @@ func markTargetStepDone(state *store.ReleaseTargetRun, step string) {
 }
 
 func expandTargetCommand(command string, run *store.ReleaseRun, plan *executionPlan, target planTarget) string {
-	version, tag := run.TargetVersion, run.TagName
-	if selected, ok := plan.releaseVersionForGroup(target.VersionGroup); ok {
-		version, tag = selected.TargetVersion, selected.TagName
-	}
-	return strings.NewReplacer(
-		"${VERSION}", version,
-		"${TAG}", tag,
-		"${COMMIT_SHA}", run.CommitSHA,
-		"${TARGET_ID}", target.ID,
-	).Replace(command)
+	forTarget := plan.targetRun(run, target)
+	return expandTargetValues(&forTarget, target, command)
 }
 
-func targetArtifactPatterns(target planTarget) []string {
-	out := make([]string, 0, len(target.Artifacts))
+// Always start from the original run. An unversioned target must never inherit
+// another target's tag or version from a previous iteration.
+func (plan *executionPlan) targetRun(run *store.ReleaseRun, target planTarget) store.ReleaseRun {
+	bound := *run
+	if selected, ok := plan.releaseVersionForGroup(target.VersionGroup); ok {
+		bound.TargetVersion, bound.TagName = selected.TargetVersion, selected.TagName
+	}
+	return bound
+}
+
+func (s *Service) verifyArtifactCommand(ctx context.Context, run *store.ReleaseRun, target planTarget, working string, check releaseconfig.Verification) error {
+	s.log(run.ID, "event", target.Name+"：验证 "+check.Name)
+	seconds := check.TimeoutSeconds
+	if seconds == 0 {
+		seconds = 600
+	}
+	verifyCtx, cancel := commandContext(ctx, time.Duration(seconds)*time.Second)
+	defer cancel()
+	out, err := runTargetCommand(verifyCtx, s.targetRunner, working, expandTargetValues(run, target, check.Command))
+	if strings.TrimSpace(out) != "" {
+		s.log(run.ID, "stdout", target.Name+"\n"+truncateTargetOutput(redactSensitiveLog(out)))
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return &Error{Code: "artifact_verification_failed", Message: target.Name + " 的产物验证失败：" + check.Name}
+	}
+	return nil
+}
+
+func (target planTarget) artifactPatterns() []string {
 	patterns := append([]string{}, target.Artifacts...)
 	for _, rule := range target.ArtifactRules {
 		patterns = append(patterns, rule.Pattern)
 	}
-	for _, pattern := range patterns {
+	return patterns
+}
+
+func expandedArtifactPatterns(run *store.ReleaseRun, plan *executionPlan, target planTarget) []string {
+	patterns := target.artifactPatterns()
+	for i, pattern := range patterns {
 		pattern = filepath.ToSlash(filepath.Clean(filepath.FromSlash(pattern)))
 		if target.WorkingDir != "" && target.WorkingDir != "." {
 			pattern = strings.TrimSuffix(filepath.ToSlash(target.WorkingDir), "/") + "/" + pattern
 		}
-		out = append(out, pattern)
+		patterns[i] = expandTargetCommand(pattern, run, plan, target)
 	}
-	return out
+	return patterns
 }
 
-func matchesAnyArtifact(path string, patterns []string) bool {
+type artifactPatterns []*regexp.Regexp
+
+func compileArtifacts(patterns []string) artifactPatterns {
+	compiled := make(artifactPatterns, len(patterns))
+	for i, p := range patterns {
+		compiled[i] = globPattern(p)
+	}
+	return compiled
+}
+
+func (compiled artifactPatterns) matches(path string) bool {
 	path = filepath.ToSlash(path)
-	for _, pattern := range patterns {
-		if globPattern(pattern).MatchString(path) {
+	for _, re := range compiled {
+		if re.MatchString(path) {
 			return true
 		}
 	}
@@ -375,13 +427,13 @@ func matchesAnyArtifact(path string, patterns []string) bool {
 }
 
 func globPattern(pattern string) *regexp.Regexp {
-	pattern = filepath.ToSlash(pattern)
+	chars := []rune(filepath.ToSlash(pattern))
 	var out strings.Builder
 	out.WriteByte('^')
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
+	for i := 0; i < len(chars); i++ {
+		switch chars[i] {
 		case '*':
-			if i+1 < len(pattern) && pattern[i+1] == '*' {
+			if i+1 < len(chars) && chars[i+1] == '*' {
 				out.WriteString(".*")
 				i++
 			} else {
@@ -390,7 +442,7 @@ func globPattern(pattern string) *regexp.Regexp {
 		case '?':
 			out.WriteString("[^/]")
 		default:
-			out.WriteString(regexp.QuoteMeta(string(pattern[i])))
+			out.WriteString(regexp.QuoteMeta(string(chars[i])))
 		}
 	}
 	out.WriteByte('$')

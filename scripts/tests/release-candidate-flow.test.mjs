@@ -27,10 +27,33 @@ function fixture(){
  const deps={savePreparation:async()=>{},autoSubmitting:ref(false),canSubmit,candidateReady,canPublish:computed(()=>canSubmit.value && candidateReady.value),submissionPlanSignature:ref('original-plan'),publish:async()=>{published.push(candidate.value.id)},nextTick:async()=>{},bodyRef:ref(null),tr:v=>v,checkingCandidate,preflight:ref({}),error:ref(''),disposed:false,props:{app:{id:'app'}},candidate,candidateSignature:ref(''),candidateRequest:ref({intent:'formal'}),profileBody:()=>({}),applyPreflight:value=>applied.push(value),messageOf:String,
  api:{saveReleaseProfile:async()=>{},releasePreflight:async()=>({}),prepareReleaseCandidate:async()=>({...prepared}),checkReleaseCandidate:()=>{const d=deferred();checks.push(d);return d.promise},getReleaseCandidate:()=>{const d=deferred();polls.push(d);return d.promise},cancelReleaseCandidate:async()=>({...prepared,status:'cancelled'})},setTimeout:callback=>{timers.push(callback);return timers.length},clearTimeout:()=>{}}
  Object.assign(deps,{reviewSignature:ref(''),findingDecisions:ref({}),ignoringFile:ref(false),publishing:ref(false),manualDecisions:ref([]),versionPlanNotice:ref(''),candidateNeedsAttention:computed(()=>['blocked','failed'].includes(candidate.value?.status))})
+ Object.assign(deps,{errorCode:ref(''),mergeReview:ref(null),ApiError:class ApiError extends Error {}})
  const actions=new Function(...Object.keys(deps),`let candidateEpoch=0,candidatePoll=null,candidateAbort=null;${code};return {inspectCandidate,cancelCandidate,submitRelease,ignoreSafetyFile,dispose:()=>{disposed=true}}`)(...Object.values(deps))
  return {...actions,...deps,checks,polls,timers,applied,published}
 }
 async function until(test){for(let i=0;i<30&&!test();i++)await Promise.resolve();assert.ok(test(),'asynchronous stage not reached')}
+test('merge review requires explicit one-time approval and never publishes from the preview', async () => {
+ const f = fixture()
+ const review = { fingerprint: 'first-plan', files: ['src/theme.ts'], commands: ['npm test'] }
+ const requests = []
+ f.api.prepareReleaseCandidate = async (_, request) => {
+  requests.push(request)
+  if (!request.mergeApproval) {
+   throw Object.assign(new f.ApiError('Review merge'), { code: 'release_sync_merge_review', mergeReview: review })
+  }
+  return { ...f.prepared, id:'reviewed', status:'passed', accepted:true, sensitiveFindings:[], dependencyFindings:[], checkResults:[] }
+ }
+ await f.submitRelease()
+ assert.deepEqual(f.mergeReview.value, review)
+ assert.equal(f.checks.length, 0)
+ assert.equal(await f.inspectCandidate(false, review.fingerprint), true)
+ assert.equal(f.mergeReview.value, null)
+ assert.deepEqual(requests.map(r => r.mergeApproval), [undefined, 'first-plan'])
+ assert.equal(JSON.parse(f.candidateSignature.value).mergeApproval, undefined)
+ assert.deepEqual(f.published, [])
+ assert.equal(await f.inspectCandidate(), false)
+ assert.equal(requests.at(-1).mergeApproval, undefined)
+})
 test('permanent ignore refreshes files without committing or discarding other decisions',async()=>{
  const f=fixture(),pending=deferred(),file={path:'notes/local.txt',contentFingerprint:'same',tracked:false},calls=[]
  f.candidate.value={id:'old',accepted:true};f.candidateSignature.value='old'

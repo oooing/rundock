@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,25 +20,16 @@ func (s *Service) executeLocalBuild(ctx context.Context, done func(), run *store
 	stage := "local_freezing"
 	fail := func(err error) {
 		code, message := "local_build_failed", "本地构建失败，请查看构建日志"
-		status, severity := "failed", "error"
 		if typed, ok := err.(*Error); ok {
 			code, message = typed.Code, typed.Message
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			code, message = "local_build_cancelled", "本地构建已取消；已经验证并保存的产物仍可取回"
-			status, severity = "cancelled", "info"
 		}
-		s.log(run.ID, severity, message)
-		_ = s.store.UpdateReleaseRun(run.ID, status, stage, run.CommitSHA, code, message, true)
-		if targets, err := s.store.ReleaseTargetRuns(run.ID); err == nil {
-			for _, target := range targets {
-				if target.Status != "succeeded" {
-					_ = s.store.UpdateReleaseTargetRun(run.ID, target.TargetID, status, stage, code, message, false, true)
-				}
-			}
+		// Never mutate a project directory to record a failure in a local build.
+		if saveErr := s.store.StopLocalBuild(run, stage, code, redact(message)); saveErr != nil {
+			log.Printf("[local-build] persist terminal status %s: %s", run.ID, redact(saveErr.Error()))
 		}
-		// Task logs and fault state stay in the instance database. Project-local
-		// diagnostics would mutate the source directory of this read-only build.
 	}
 	setStage := func(value, message string) error {
 		if err := ctx.Err(); err != nil {
@@ -61,9 +53,7 @@ func (s *Service) executeLocalBuild(ctx context.Context, done func(), run *store
 	}
 	patterns := []string{}
 	for _, target := range plan.Targets {
-		for _, pattern := range targetArtifactPatterns(target) {
-			patterns = append(patterns, expandTargetCommand(pattern, run, &plan.executionPlan, target))
-		}
+		patterns = append(patterns, expandedArtifactPatterns(run, &plan.executionPlan, target)...)
 	}
 	snapshotCtx, cancelSnapshot := commandContext(ctx, 5*time.Minute)
 	snapshot, err := s.createLocalSnapshot(snapshotCtx, run.RepoRoot, patterns)
@@ -77,14 +67,10 @@ func (s *Service) executeLocalBuild(ctx context.Context, done func(), run *store
 		fail(&Error{Code: "local_build_config_changed", Message: "复制期间构建配置发生变化，请刷新设置后重新构建"})
 		return
 	}
-	for _, target := range plan.Targets {
-		groups := make([]releaseconfig.VersionGroup, 0, len(plan.VersionGroups))
-		for _, group := range plan.VersionGroups {
-			groups = append(groups, releaseconfig.VersionGroup{ID: group.ID, Name: group.Name, CurrentVersion: group.CurrentVersion, VersionFiles: group.VersionFiles})
-		}
-		version, err := localTargetVersion(snapshot.Root, groups, target.VersionGroup)
-		expected, _ := plan.releaseVersionForGroup(target.VersionGroup)
-		if err != nil || expected.TargetVersion != version {
+	for _, group := range plan.VersionGroups {
+		version, err := currentGroupVersion(snapshot.Root, group)
+		expected, ok := plan.releaseVersionForGroup(group.ID)
+		if err != nil || !ok || expected.TargetVersion != version {
 			fail(&Error{Code: "local_build_version_changed", Message: "源码中的当前版本发生变化或无法读取，请刷新后重新构建"})
 			return
 		}
@@ -101,30 +87,22 @@ func (s *Service) executeLocalBuild(ctx context.Context, done func(), run *store
 	run.ExecutionPlan = raw
 	s.log(run.ID, "event", "源码快照已冻结；使用当前版本，不改变开发目录")
 	for _, target := range plan.Targets {
-		version, _ := plan.releaseVersionForGroup(target.VersionGroup)
-		targetRun := *run
-		targetRun.RepoRoot, targetRun.TargetVersion = snapshot.Root, version.TargetVersion
+		targetRun := plan.targetRun(run, target)
+		targetRun.RepoRoot = snapshot.Root
 		working, err := secureProjectPath(snapshot.Root, target.WorkingDir, true)
 		if err != nil {
 			fail(&Error{Code: "local_build_working_dir_invalid", Message: target.Name + " 的工作目录未包含在源码快照中"})
 			return
 		}
-		steps := []targetStep{}
-		if target.Steps.Check != "" {
-			steps = append(steps, targetStep{"check", target.Steps.Check})
-		}
-		if target.Selection.Build {
-			steps = append(steps, targetStep{"build", target.Steps.Build})
-		}
-		if target.Selection.Package {
-			steps = append(steps, targetStep{"package", target.Steps.Package})
-		}
-		for _, step := range steps {
+		for _, step := range targetStepsForPhase(target, &store.ReleaseTargetRun{}, false, false) {
 			if err := setStage("local_"+step.name, target.Name+"："+stepLabel(step.name)); err != nil {
 				fail(err)
 				return
 			}
-			_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", step.name, "", "", true, false)
+			if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "running", step.name, "", "", true, false); err != nil {
+				fail(err)
+				return
+			}
 			command := expandTargetCommand(step.command, &targetRun, &plan.executionPlan, target)
 			stepCtx, cancel := commandContext(ctx, stepTimeout(target, step.name))
 			out, commandErr := runTargetCommand(stepCtx, s.targetRunner, working, command)
@@ -154,19 +132,8 @@ func (s *Service) executeLocalBuild(ctx context.Context, done func(), run *store
 			return
 		}
 		for _, verification := range target.Verification {
-			s.log(run.ID, "event", target.Name+"：验证 "+verification.Name)
-			seconds := verification.TimeoutSeconds
-			if seconds == 0 {
-				seconds = 600
-			}
-			verifyCtx, cancel := commandContext(ctx, time.Duration(seconds)*time.Second)
-			out, verifyErr := runTargetCommand(verifyCtx, s.targetRunner, working, expandTargetCommand(verification.Command, &targetRun, &plan.executionPlan, target))
-			cancel()
-			if out != "" {
-				s.log(run.ID, "stdout", target.Name+"\n"+truncateTargetOutput(out))
-			}
-			if verifyErr != nil {
-				fail(&Error{Code: "artifact_verification_failed", Message: target.Name + " 的产物验证失败：" + verification.Name})
+			if err := s.verifyArtifactCommand(ctx, &targetRun, target, working, verification); err != nil {
+				fail(err)
 				return
 			}
 		}
@@ -182,26 +149,29 @@ func (s *Service) executeLocalBuild(ctx context.Context, done func(), run *store
 			fail(err)
 			return
 		}
-		_ = s.store.UpdateReleaseTargetRun(run.ID, target.ID, "succeeded", "completed", "", "", true, true)
+		if err := s.store.UpdateReleaseTargetRun(run.ID, target.ID, "succeeded", "completed", "", "", true, true); err != nil {
+			fail(err)
+			return
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		fail(err)
 		return
 	}
-	if err := s.store.UpdateReleaseRun(run.ID, "succeeded", "completed", run.CommitSHA, "", "", true); err != nil {
+	if err := s.store.CompleteRelease(run.ID, run.CommitSHA, "本地构建完成，产物已保存；未提交代码、未创建 Tag、未上传"); err != nil {
 		fail(err)
 		return
 	}
-	s.log(run.ID, "event", "本地构建完成，产物已保存；未提交代码、未创建 Tag、未上传")
 }
 
 func validateLocalSnapshotSources(ctx context.Context, snapshot *localBuildSnapshot) error {
+	buffer := make([]byte, 64*1024)
 	for rel, expected := range snapshot.Files {
 		path, err := secureProjectPath(snapshot.Root, rel, false)
 		if err != nil {
 			return &Error{Code: "local_build_source_changed", Message: "构建命令删除或替换了冻结源码，已停止保存产物"}
 		}
-		hash, err := localSourceHash(ctx, path)
+		hash, _, err := sourceDigest(ctx, path, buffer)
 		if err != nil || hash != expected {
 			return &Error{Code: "local_build_source_changed", Message: "构建命令修改了冻结源码，已停止保存产物"}
 		}
@@ -211,8 +181,14 @@ func validateLocalSnapshotSources(ctx context.Context, snapshot *localBuildSnaps
 
 // Keep plan inspection separate from normal release execution and retry logic.
 func IsLocalBuild(run *store.ReleaseRun) bool {
+	if run == nil {
+		return false
+	}
+	if run.Intent != "" {
+		return strings.TrimSpace(run.Intent) == LocalBuildIntent
+	}
 	var meta struct {
 		Intent string `json:"intent"`
 	}
-	return run != nil && json.Unmarshal(run.ExecutionPlan, &meta) == nil && strings.TrimSpace(meta.Intent) == LocalBuildIntent
+	return json.Unmarshal(run.ExecutionPlan, &meta) == nil && strings.TrimSpace(meta.Intent) == LocalBuildIntent
 }

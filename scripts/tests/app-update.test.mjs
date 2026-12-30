@@ -847,3 +847,43 @@ test('manual recheck clears the exhausted error, can be closed, and never reopen
   assert.equal(s.appUpdate.dialogOpen, false)
   assert.equal(s.appUpdate.error, '')
 })
+
+test('restore retry retains the lock on a lost result, then reconciles without starting a second restore', async () => {
+  const calls = []
+  let offline = false, restored = false
+  const s = store(native(calls, {
+    app_update_status: () => {
+      if (offline) throw Error('offline')
+      return restored ? null : report('finished', { remaining: [project] })
+    },
+    retry_update_restore: () => { offline = true; restored = true },
+  }))
+  await s.prepareStartupUpdate()
+  await s.retryUpdateRestore()
+  assert.equal(s.appUpdate.phase, 'restoring')
+  assert.equal(s.projectRecovery(project).pending, true)
+  await s.retryUpdateRestore()
+  offline = false
+  await s.tick()
+  assert.equal(s.appUpdate.phase, 'current')
+  assert.equal(s.projectRecovery(project), null)
+  assert.equal(s.timers.size, 0)
+  assert.equal(commands(calls).filter(c => c === 'retry_update_restore').length, 1)
+})
+
+test('a lost stage reply followed by a confirmed absent journal returns to manual retry only', async () => {
+  const calls = []
+  let offline = true
+  const s = store(native(calls, {
+    stage_app_update: () => { throw Error('IPC unavailable') },
+    app_update_status: () => { if (offline) throw Error('offline'); return null },
+  }))
+  ready(s)
+  await s.stageAppUpdate()
+  assert.equal(s.appUpdate.phase, 'staging')
+  offline = false
+  await s.tick()
+  assert.equal(s.appUpdate.phase, 'ready')
+  assert.equal(s.timers.size, 0)
+  assert.equal(commands(calls).filter(c => c === 'stage_app_update').length, 1)
+})

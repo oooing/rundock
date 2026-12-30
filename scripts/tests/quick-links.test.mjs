@@ -121,3 +121,36 @@ test('desktop shell opens HTTP(S) links, not local files or arbitrary protocols'
     assert.ok(!allowed.test(url))
   }
 })
+
+test('link icons use the name first, ignore query strings and honor manual overrides on reload', async () => {
+  const settings = {}
+  const state = boot(settings, null)
+  for (const [name, url, expected] of [
+    ['生产服', 'https://test.example.org/admin', 'globe'],
+    ['预发布', '', 'flask'], ['管理后台', '', 'grid'], ['API 文档', '', 'book'],
+    ['接口', '', 'code'], ['监控', '', 'activity'], ['数据库', '', 'database'],
+    ['NAS', '', 'server'], ['入口', 'https://github.com/user/project', 'github'],
+    ['', 'docs.example.org', 'book'], ['入口', 'example.org/admin', 'grid'],
+    ['未知', 'https://example.org/?next=admin#docs', 'link'],
+    ['资料', 'https://github.com.example.org', 'link'],
+  ]) assert.equal(state.suggestLinkIcon(name, url), expected, name || url)
+  await state.loadQuickLinks([project])
+  await state.saveQuickLinks(project, () => [{ ...link, icon: 'server' }])
+  const next = boot(settings, null)
+  await next.loadQuickLinks([readded])
+  assert.equal(next.quickLinkIcon(next.quickLinksFor(readded)[0]), 'server')
+})
+
+test('three custom links per project, without truncating legacy lists', async () => {
+  const items = ['a', 'b', 'c', 'd'].map(id => ({ ...link, id, url: 'https://example.org/' + id }))
+  const settings = { [key]: JSON.stringify(items) }
+  const state = boot(settings, null)
+  await state.loadQuickLinks([project])
+  assert.deepEqual(state.quickLinksFor(project), items)
+  await state.saveQuickLinks(project, current => current.slice(1))
+  await assert.rejects(state.saveQuickLinks(project, () => items), /limit/)
+  assert.deepEqual(JSON.parse(settings[key]), items.slice(1))
+  await state.saveQuickLinks(project, current => current.slice(1))
+  await state.saveQuickLinks(project, current => [...current, items[0]])
+  assert.equal(state.quickLinksFor(project).length, 3)
+})

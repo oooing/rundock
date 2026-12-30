@@ -8,30 +8,24 @@ import (
 	"strings"
 )
 
-func findMissingLocalDependencies(candidateRoot, sourceRoot string, selected []string, classifications []FileClassification) []DependencyFinding {
+func missingDependencies(candidateRoot, sourceRoot string, selected []string, classifications []FileClassification, imports map[string][]string) []DependencyFinding {
 	classByPath := map[string]FileClassification{}
 	for _, item := range classifications {
 		classByPath[item.Path] = item
 	}
-	selectedSet := map[string]bool{}
-	for _, rel := range selected {
-		selectedSet[filepath.ToSlash(rel)] = true
-	}
+	chosen := selectedSet(selected)
 	findings := []DependencyFinding{}
 	seen := map[string]bool{}
 	for _, rel := range selected {
 		rel = filepath.ToSlash(rel)
-		raw, err := os.ReadFile(filepath.Join(candidateRoot, filepath.FromSlash(rel)))
-		if err != nil {
+		specs, exists := imports[rel]
+		if !exists {
 			if !strings.Contains(classByPath[rel].Status, "D") {
 				findings = append(findings, DependencyFinding{Kind: "unreadable", Path: rel, Missing: rel, Blocked: true, Reason: "无法读取选中文件，不能验证依赖关系"})
 			}
 			continue
 		}
-		if looksBinary(raw) {
-			continue
-		}
-		for _, spec := range localImportSpecs(rel, string(raw)) {
+		for _, spec := range specs {
 			resolved, ok, warning := resolveOneLocalModule(candidateRoot, sourceRoot, path.Dir(rel), spec)
 			key := rel + "->" + spec
 			if seen[key] {
@@ -65,7 +59,7 @@ func findMissingLocalDependencies(candidateRoot, sourceRoot string, selected []s
 				finding.Reason = "引用指向被排除的本地资料或敏感文件，不会自动加入发布"
 			} else if class.Category == CategoryReview {
 				finding.Reason = "引用指向需要确认的文件，不能自动加入"
-			} else if sourceExists(sourceRoot, resolved) && !selectedSet[resolved] {
+			} else if sourceExists(sourceRoot, resolved) && !chosen[resolved] {
 				finding.Reason = "本机有同名文件未选入；是否需要它，由项目检查和构建确认"
 			}
 			findings = append(findings, finding)

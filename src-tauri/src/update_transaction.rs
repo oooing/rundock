@@ -92,8 +92,11 @@ fn reconcile_finished(p: &mut Pending, active: bool, apps: &[serde_json::Value])
         p.error.clear();
     }
     p.failures.clear();
+    let by_id: std::collections::HashMap<_, _> = apps.iter()
+        .filter_map(|app| Some((app["id"].as_str()?, app)))
+        .collect();
     p.remaining.retain(|project| {
-        let app = apps.iter().find(|a| a["id"].as_str() == Some(&project.id));
+        let app = by_id.get(project.id.as_str());
         let message = match app.and_then(|a| a["status"].as_str()) {
             Some("running") if app.and_then(|a| a["runId"].as_str()).is_some_and(|id| !id.is_empty()) => return false,
             Some("running") => "项目由其他方式运行，未接管；请在项目卡片确认。",
@@ -115,7 +118,8 @@ fn reconcile_finished(p: &mut Pending, active: bool, apps: &[serde_json::Value])
 pub fn status(directory: &Path, port: u16, current: &str) -> Result<Option<Status>, String> {
     let Some(mut p) = load(directory)? else { return Ok(None) };
     let mut snapshot = serde_json::to_vec(&p).map_err(|e| e.to_string())?;
-    let health = request_with_timeout(port, "/api/health", None, Duration::from_secs(3));
+    let http = client()?;
+    let health = request_with_timeout(&http, port, "/api/health", None, Duration::from_secs(3));
     let backend = health.ok().and_then(|v| v["version"].as_str().map(str::to_owned));
     let mut status_error = String::new();
     // A keep-projects exit preserves the backend. Reopening the new shell is
@@ -151,7 +155,7 @@ pub fn status(directory: &Path, port: u16, current: &str) -> Result<Option<Statu
             && at_least(current, &p.version);
         // Network reads must not hold the recovery lock: acknowledging a result
         // or retrying recovery must remain available while a status poll waits.
-        let apps = request_with_timeout(port, "/api/apps", None, Duration::from_secs(5));
+        let apps = request_with_timeout(&http, port, "/api/apps", None, Duration::from_secs(5));
         if let Ok(_guard) = RECOVERY_LOCK.try_lock() {
             let Some(latest) = load(directory)? else { return Ok(None) };
             if serde_json::to_vec(&latest).map_err(|e| e.to_string())? != snapshot {
@@ -323,26 +327,23 @@ pub fn request(
     route: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    request_with_timeout(port, route, body, Duration::from_secs(120))
+    request_with_timeout(&client()?, port, route, body, Duration::from_secs(15))
 }
 fn request_with_timeout(
+    c: &Client,
     port: u16,
     route: &str,
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
-    let c = Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(timeout)
-        .build()
-        .map_err(|e| e.to_string())?;
     let url = format!("http://127.0.0.1:{port}{route}");
     let r = if let Some(b) = body {
-        c.post(url).json(b).send()
+        c.post(url).json(b)
     } else {
-        c.get(url).send()
+        c.get(url)
     }
+    .timeout(timeout)
+    .send()
     .map_err(|e| format!("无法连接后台：{e}"))?;
     let status = r.status();
     let data: serde_json::Value = r
@@ -418,6 +419,17 @@ fn restore_status(status: Option<&str>) -> Result<bool, String> {
         _ => Err("无法识别项目状态，未确认恢复；请刷新项目列表后重试。".into()),
     }
 }
+// A healthy unrelated listener is not proof that this recovery succeeded.
+// Older sidecars omit runId on POST, but still include it on the project view.
+fn restored_run(app: &serde_json::Value, expected: Option<&str>) -> Result<bool, String> {
+    let ready = restore_status(app["status"].as_str())?;
+    let actual = app["runId"].as_str().filter(|id| !id.is_empty());
+    if (ready && actual.is_none()) || (expected.is_some() && actual != expected) {
+        return Err("无法确认本次恢复的项目进程，请在项目卡片查看状态。".into());
+    }
+    Ok(ready)
+}
+
 pub fn restore(directory: &Path, port: u16) -> Result<(), String> {
     let _guard = RECOVERY_LOCK.try_lock().map_err(|_| "正在恢复项目，请稍候")?;
     let Some(mut p) = load(directory)? else {
@@ -431,8 +443,9 @@ pub fn restore(directory: &Path, port: u16) -> Result<(), String> {
     }
     p.phase = "restoring".into();
     p.failures.clear();
+    let http = client()?;
     if p.error.is_empty() {
-        match request(port, "/api/health", None) {
+        match request_with_timeout(&http, port, "/api/health", None, Duration::from_secs(3)) {
             Ok(health) if health["version"].as_str() == Some(p.version.as_str()) => {}
             _ => {
                 p.error =
@@ -446,6 +459,7 @@ pub fn restore(directory: &Path, port: u16) -> Result<(), String> {
         let result: Result<(), String> = (|| {
             let until = Instant::now() + Duration::from_secs(60);
             let response = request_with_timeout(
+                &http,
                 port,
                 "/api/desktop/update-restore",
                 Some(&serde_json::to_value(&project).map_err(|e| e.to_string())?),
@@ -454,6 +468,7 @@ pub fn restore(directory: &Path, port: u16) -> Result<(), String> {
             if restore_status(response["status"].as_str())? {
                 return Ok(());
             }
+            let expected = response["runId"].as_str();
             loop {
                 if Instant::now() > until {
                     return Err(
@@ -462,6 +477,7 @@ pub fn restore(directory: &Path, port: u16) -> Result<(), String> {
                     );
                 }
                 let app = request_with_timeout(
+                    &http,
                     port,
                     &format!("/api/apps/{}", project.id),
                     None,
@@ -469,7 +485,7 @@ pub fn restore(directory: &Path, port: u16) -> Result<(), String> {
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_secs(3)),
                 )?;
-                if restore_status(app["status"].as_str())? {
+                if restored_run(&app, expected)? {
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -867,6 +883,19 @@ mod tests {
         fs::remove_file(path(&dir)).unwrap();
         fs::remove_dir(dir).unwrap();
     }
+    #[test]
+    fn recovery_requires_the_managed_run_that_was_just_started() {
+        let running = serde_json::json!({"status":"running","runId":"r1"});
+        assert_eq!(restored_run(&running, Some("r1")), Ok(true));
+        assert_eq!(restored_run(&running, None), Ok(true));
+        assert!(restored_run(&running, Some("r2")).is_err());
+        let external = serde_json::json!({"status":"running","runId":""});
+        assert!(restored_run(&external, None).is_err());
+        assert!(restored_run(&external, Some("r1")).is_err());
+        let starting = serde_json::json!({"status":"starting","runId":"r1"});
+        assert_eq!(restored_run(&starting, Some("r1")), Ok(false));
+    }
+
     #[test]
     fn degraded_recovery_finishes_promptly_and_continues_other_projects() {
         use std::io::Read;

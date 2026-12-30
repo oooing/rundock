@@ -1,18 +1,13 @@
 package launcher
 
 import (
-	"bufio"
 	"fmt"
-	"io"
-	"net"
-	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
-	"strconv"
-	"strings"
 
 	"github.com/launcher-sidecar/internal/app"
+	"github.com/launcher-sidecar/internal/entry"
+	"github.com/launcher-sidecar/internal/importer"
+	"github.com/launcher-sidecar/internal/logbus"
 	"github.com/launcher-sidecar/internal/store"
 )
 
@@ -20,91 +15,22 @@ import (
 // Legacy rundock:timeout is accepted but no longer limits startup readiness.
 // Guessed port hints are never requirements.
 type startupReadiness struct {
-	openURL string
-	urls    map[int]string
-	reached bool
+	openURL   string
+	urls      map[int]string
+	reached   bool
+	listeners *runListeners // current discovery round, confined to watchServices
 }
 
 func readStartupReadiness(path string) (*startupReadiness, error) {
-	r := &startupReadiness{urls: map[int]string{}}
-	if path == "" {
-		return r, nil
-	}
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".cmd", ".bat", ".ps1":
-	default:
-		return r, nil // JSON, executables and other adapters retain existing behavior.
-	}
-	f, err := os.Open(path)
+	text, err := entry.ReadScript(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	scan := bufio.NewScanner(io.LimitReader(f, 1024*1024+1))
-	scan.Buffer(make([]byte, 4096), 1024*1024+1)
-	for scan.Scan() {
-		line := strings.TrimSpace(strings.TrimPrefix(scan.Text(), "\ufeff"))
-		switch {
-		case strings.HasPrefix(line, "#"):
-			line = strings.TrimSpace(line[1:])
-		case strings.HasPrefix(line, "::"):
-			line = strings.TrimSpace(line[2:])
-		case strings.HasPrefix(strings.ToLower(line), "rem "):
-			line = strings.TrimSpace(line[4:])
-		default:
-			continue
-		}
-		if !strings.HasPrefix(strings.ToLower(line), "rundock:") {
-			continue
-		}
-		fields := strings.Fields(line)
-		switch strings.ToLower(fields[0]) {
-		case "rundock:ready", "rundock:open":
-			if len(fields) != 2 {
-				return nil, fmt.Errorf("%s 每行需要一个本机 HTTP 地址", fields[0])
-			}
-			u, err := url.Parse(fields[1])
-			if err != nil {
-				return nil, fmt.Errorf("无效就绪地址: %s", fields[1])
-			}
-			host := u.Hostname()
-			ip := net.ParseIP(host)
-			if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || (host != "localhost" && (ip == nil || !ip.IsLoopback())) {
-				return nil, fmt.Errorf("就绪地址必须为本机 HTTP/HTTPS 地址: %s", fields[1])
-			}
-			port, err := strconv.Atoi(u.Port())
-			if err != nil || port < 1 || port > 65535 {
-				return nil, fmt.Errorf("就绪地址需要明确端口: %s", fields[1])
-			}
-			if strings.EqualFold(fields[0], "rundock:open") {
-				if r.openURL != "" {
-					return nil, fmt.Errorf("主打开地址只能声明一次")
-				}
-				r.openURL = fields[1]
-				continue
-			}
-			if _, ok := r.urls[port]; ok {
-				return nil, fmt.Errorf("就绪端口 %d 重复声明", port)
-			}
-			r.urls[port] = fields[1]
-		case "rundock:timeout":
-			if len(fields) != 2 {
-				return nil, fmt.Errorf("rundock:timeout 需要 1–600 秒")
-			}
-			secs, err := strconv.Atoi(fields[1])
-			if err != nil || secs < 1 || secs > 600 {
-				return nil, fmt.Errorf("rundock:timeout 需要 1–600 秒")
-			}
-			// Validate old declarations for compatibility, but elapsed time alone
-			// cannot distinguish a slow build from a failed startup.
-		default:
-			return nil, fmt.Errorf("未知启动声明: %s", fields[0])
-		}
+	d, err := importer.ParseDirectives(text)
+	if err != nil {
+		return nil, err
 	}
-	if err := scan.Err(); err != nil {
-		return nil, fmt.Errorf("读取启动声明: %w", err)
-	}
-	return r, nil
+	return &startupReadiness{urls: d.Ready, openURL: d.OpenURL}, nil
 }
 
 // Only services discovered for this run can satisfy requirements. A stranger
@@ -131,7 +57,7 @@ func (r *startupReadiness) pending(svcs []*store.AppService) []string {
 }
 
 // Return true while explicit startup requirements block normal aggregation.
-func (l *Launcher) waitForReadiness(rt *app.Runtime, r *startupReadiness, svcs []*store.AppService) bool {
+func (l *Launcher) waitForReadiness(rt *app.Runtime, r *startupReadiness, svcs []*store.AppService, checks map[string]*serviceHealthCheck, col *logbus.Collector) bool {
 	if r == nil || len(r.urls) == 0 {
 		return false
 	}
@@ -144,10 +70,21 @@ func (l *Launcher) waitForReadiness(rt *app.Runtime, r *startupReadiness, svcs [
 	if r.reached {
 		return false
 	}
-	// Keep waiting until the declared services are ready. Process exit/stop is
-	// handled by the lifecycle watcher, not inferred from a wall-clock limit.
-	if rt.GetStatus() != app.StatusStarting {
-		l.Manager.Transition(rt, app.StatusStarting, nil)
+	// A slow build has no listener yet. Only consecutive failed probes of a
+	// discovered requirement warrant a warning. Keep polling in either state.
+	for _, svc := range svcs {
+		check := checks[svc.ID]
+		if r.urls[svc.Port] == "" || svc.Health != "unhealthy" || check == nil || check.failures < startupFailureThreshold {
+			continue
+		}
+		if rt.GetStatus() != app.StatusDegraded {
+			if col != nil {
+				col.Warn(fmt.Sprintf("[就绪] 端口 %d 连续 %d 次检查失败，正在自动重试", svc.Port, startupFailureThreshold))
+			}
+			l.Manager.Transition(rt, app.StatusDegraded, nil)
+		}
+		return true
 	}
+	l.Manager.Transition(rt, app.StatusStarting, nil)
 	return true
 }

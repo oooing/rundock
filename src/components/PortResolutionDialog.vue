@@ -102,9 +102,9 @@ async function confirm(temporary = false) {
   confirming.value = true
   error.value = ''
   try {
-    if (temporary) await api.startTemporaryPort(id, token)
-    else await api.resolvePorts(id, token)
-    await appsStore.load()
+    const before = appsStore.findApp(id)
+    const result = await (temporary ? api.startTemporaryPort : api.resolvePorts)(id, token)
+    await appsStore.reconcileOperation(id, before, result.app)
     if (!disposed && id === props.appId) dialog.value?.close()
   } catch (cause: unknown) {
     if (!disposed && id === props.appId) error.value = cause instanceof Error ? cause.message : String(cause)

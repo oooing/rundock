@@ -6,9 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/launcher-sidecar/internal/store"
@@ -69,13 +67,17 @@ func (s *Service) sealLocalBuildArtifacts(ctx context.Context, run *store.Releas
 	if authoritative.AppID != run.AppID || !localArtifactTargetBelongs(plan, target.ID) {
 		return &Error{Code: "local_artifact_identity_invalid", Message: "产物不属于此任务的本地构建目标"}
 	}
-	if err := s.captureTargetArtifacts(run, target, workingDir); err != nil {
+	if err := s.captureTargetArtifacts(ctx, run, target, workingDir); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	files, sources, err := s.localArtifactSources(run, target, workingDir)
+	artifacts, err := s.store.ReleaseArtifacts(run.ID)
+	if err != nil {
+		return err
+	}
+	manifest, sources, err := localArtifactPlan(run, target, artifacts)
 	if err != nil {
 		return err
 	}
@@ -91,12 +93,11 @@ func (s *Service) sealLocalBuildArtifacts(ctx context.Context, run *store.Releas
 		return err
 	}
 	defer lease.release()
-	manifest := localArtifactManifest{SchemaVersion: 1, RunID: run.ID, AppID: run.AppID, TargetID: target.ID, Files: files}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		return err
 	}
-	if err := s.writeLocalArtifactDirectory(ctx, authoritative, plan, run, dir, target.ID, raw, files, sources, lease); err != nil {
+	if err := s.writeLocalArtifactDirectory(ctx, authoritative, plan, run, dir, target.ID, raw, manifest.Files, sources, lease); err != nil {
 		return err
 	}
 	if err := lease.verifyAndHoldManifest(dir, raw); err != nil {
@@ -123,74 +124,31 @@ func (s *Service) sealLocalBuildArtifacts(ctx context.Context, run *store.Releas
 	return s.store.SealLocalBuildArtifacts(run.ID, target.ID, raw)
 }
 
-func (s *Service) localArtifactSources(run *store.ReleaseRun, target planTarget, workingDir string) ([]localArtifactFile, []string, error) {
-	artifacts, err := s.store.ReleaseArtifacts(run.ID)
+// Normal saving and interrupted-build recovery must derive the exact same
+// ordered manifest. Neither uses a directory listing as proof of completion.
+func localArtifactPlan(run *store.ReleaseRun, target planTarget, artifacts []*store.ReleaseArtifact) (localArtifactManifest, []string, error) {
+	manifest := localArtifactManifest{SchemaVersion: 1, RunID: run.ID, AppID: run.AppID, TargetID: target.ID, Files: []localArtifactFile{}}
+	matches, err := matchedArtifacts(run, target, artifacts)
 	if err != nil {
-		return nil, nil, err
+		return manifest, nil, err
 	}
-	matched := map[string]*store.ReleaseArtifact{}
-	// artifactRules describe final packages. Intermediate artifacts remain in
-	// capture metadata but do not crowd the standalone build's download list.
-	if len(target.ArtifactRules) > 0 {
-		for _, rule := range target.ArtifactRules {
-			pattern := strings.NewReplacer("${VERSION}", run.TargetVersion, "${TAG}", run.TagName).Replace(rule.Pattern)
-			count := 0
-			for _, artifact := range artifacts {
-				if artifact.TargetID != target.ID {
-					continue
-				}
-				path, err := secureProjectPath(run.RepoRoot, artifact.Path, false)
-				if err != nil {
-					return nil, nil, err
-				}
-				rel, err := filepath.Rel(workingDir, path)
-				if err != nil {
-					return nil, nil, err
-				}
-				if globPattern(pattern).MatchString(filepath.ToSlash(rel)) {
-					matched[artifact.Path] = artifact
-					count++
-				}
-			}
-			if count < rule.Min || count > rule.Max {
-				return nil, nil, &Error{Code: "required_artifact_missing", Message: fmt.Sprintf("%s 必需产物 %s 需要 %d–%d 个，实际 %d 个", target.Name, pattern, rule.Min, rule.Max, count)}
-			}
-		}
-	} else {
-		for _, artifact := range artifacts {
-			if artifact.TargetID == target.ID {
-				matched[artifact.Path] = artifact
-			}
-		}
+	if len(matches) == 0 || len(matches) > 2000 {
+		return manifest, nil, &Error{Code: "local_artifacts_missing", Message: "没有找到可保存的最终产物，请检查产物配置"}
 	}
-	paths := make([]string, 0, len(matched))
-	for path := range matched {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	if len(paths) == 0 || len(paths) > 2000 {
-		return nil, nil, &Error{Code: "local_artifacts_missing", Message: "没有找到可保存的最终产物，请检查产物配置"}
-	}
-	files, sources := []localArtifactFile{}, []string{}
+	sources := make([]string, 0, len(matches))
 	names := map[string]bool{}
-	for _, path := range paths {
-		artifact := matched[path]
-		source, err := secureProjectPath(run.RepoRoot, path, false)
-		if err != nil {
-			return nil, nil, err
-		}
-		rel, err := filepath.Rel(workingDir, source)
-		name := filepath.ToSlash(rel)
-		if err != nil || !validLocalArtifactName(name) || artifact.SizeBytes <= 0 || !validLocalDigest(artifact.SHA256) {
-			return nil, nil, errors.New("产物必须是目标目录内的非空普通文件")
+	for _, match := range matches {
+		name, file := match.name, match.file
+		if !validLocalArtifactName(name) || file.SizeBytes <= 0 || !validLocalDigest(file.SHA256) {
+			return manifest, nil, errors.New("产物必须是目标目录内的非空普通文件")
 		}
 		key := strings.ToLower(name)
 		if names[key] {
-			return nil, nil, errors.New("产物名称冲突：" + name)
+			return manifest, nil, errors.New("产物名称冲突：" + name)
 		}
 		names[key] = true
-		files = append(files, localArtifactFile{ID: localArtifactID(run.ID, target.ID, name), Name: name, SizeBytes: artifact.SizeBytes, SHA256: artifact.SHA256})
-		sources = append(sources, path)
+		manifest.Files = append(manifest.Files, localArtifactFile{ID: localArtifactID(run.ID, target.ID, name), Name: name, SizeBytes: file.SizeBytes, SHA256: file.SHA256})
+		sources = append(sources, file.Path)
 	}
-	return files, sources, nil
+	return manifest, sources, nil
 }

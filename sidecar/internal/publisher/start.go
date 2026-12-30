@@ -10,6 +10,7 @@ import (
 )
 
 func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*store.ReleaseRun, error) {
+	req.CandidateID = strings.TrimSpace(req.CandidateID)
 	if previous, err := s.store.ReleaseForCandidate(appID, req.CandidateID); err != nil {
 		return nil, err
 	} else if previous != nil {
@@ -39,8 +40,8 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 		req.CreateTag = boolPtr(false)
 	}
 	checkConfig := createTag || len(req.SelectedTargets) > 0
-	// Preparing a release is local-only. Normal (non-force) pushes enforce
-	// branch and tag conflicts when uploading, without a blocking fetch/query.
+	// Remote-aware candidates carry their own checked branch and version
+	// snapshot. Legacy and local-only operations keep their original behavior.
 	pf, err := s.preflight(ctx, appID, false, createTag, checkConfig)
 	if err != nil {
 		return nil, err
@@ -59,9 +60,6 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 	if req.StatusFingerprint == "" || req.StatusFingerprint != pf.StatusFingerprint {
 		return nil, &Error{Code: "status_changed", Message: "仓库内容已变化，请重新检查后再发布"}
 	}
-	if s.repositoryBusy(pf.RepoRoot) {
-		return nil, &Error{Code: "release_in_progress", Message: "该仓库已有发布任务正在执行"}
-	}
 	if req.VersionMode == "" {
 		req.VersionMode = pf.Profile.VersionMode
 	}
@@ -79,35 +77,35 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 	if intent == "" {
 		intent = IntentFormal
 	}
-	if intent == IntentFormal && strings.TrimSpace(req.CandidateID) == "" {
+	if intent == IntentSaveProgress && req.CandidateID == "" {
+		req.SelectedPaths = selected
+		prepared, err := s.PrepareCandidate(ctx, appID, candidateRequestFromCreate(req, intent))
+		if err != nil {
+			return nil, err
+		}
+		req.CandidateID = prepared.ID
+	}
+	// Pin the candidate before checking it. A concurrent preparation must not
+	// discard this tree while we validate and freeze the operation.
+	reserved := s.reserve(pf.RepoRoot)
+	workerOwnsRepo := false
+	defer func() {
+		if reserved && !workerOwnsRepo {
+			s.release(pf.RepoRoot)
+		}
+	}()
+	if previous, err := s.store.ReleaseForCandidate(appID, req.CandidateID); err != nil || previous != nil {
+		return previous, err
+	}
+	if !reserved {
+		return nil, &Error{Code: "release_in_progress", Message: "该仓库已有发布任务正在执行"}
+	}
+	if intent == IntentFormal && req.CandidateID == "" {
 		return nil, &Error{Code: "check_required", Message: "正式发布必须先构建并验收候选版本，不能省略候选标识或在发布时自动执行检查"}
 	}
-	candidateView, candErr := s.ensureReleaseCandidate(ctx, appID, req, selected, intent)
+	candidateView, candErr := s.ensureReleaseCandidate(ctx, appID, req, selected, intent, pf)
 	if candErr != nil {
 		return nil, candErr
-	}
-	if len(candidateView.SensitiveFindings) > 0 {
-		return nil, &Error{Code: "sensitive_content", Message: "候选版本含有高可信敏感内容，已脱敏阻断，不能提交或发布"}
-	}
-	if intent == IntentFormal && hasBlockingDependency(candidateView.DependencyFindings) {
-		return nil, &Error{Code: "missing_dependency", Message: "候选版本缺少确定的配套文件，或引用了不能自动加入的本地/敏感内容"}
-	}
-	if intent == IntentFormal {
-		if !candidateReleaseReady(candidateView, req.SkipChecks) {
-			if unresolved := unresolvedReview(candidateView.Classifications, selectedSet(selected), req.ManualDecisions); len(unresolved) > 0 {
-				return nil, &Error{Code: "review_required", Message: "存在需要确认的文件，正式发布前请记录纳入或排除决定"}
-			}
-			if candidateView.MutationDetected {
-				return nil, &Error{Code: "check_changed_tree", Message: "检查命令修改了候选源内容，必须重新验证"}
-			}
-			if candidateView.Status == CheckFailed {
-				return nil, &Error{Code: "checks_failed", Message: "必需检查失败，不能正式发布"}
-			}
-			if candidateView.Status == CheckUnverified || candidateView.Status == CheckCancelled || candidateView.Status == CheckPending {
-				return nil, &Error{Code: "checks_unverified", Message: "候选版本尚未通过内容绑定检查，不能正式发布"}
-			}
-			return nil, &Error{Code: "candidate_not_accepted", Message: "正式发布必须使用已验收且内容未变化的候选版本"}
-		}
 	}
 	if requiresExternalActionsConfirmation(selectedTargets) && !req.ExternalActionsConfirmed {
 		return nil, &Error{Code: "external_actions_confirmation_required", Message: "上传或部署会影响外部环境，请明确确认后再继续"}
@@ -115,7 +113,7 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 	plan := &executionPlan{SchemaVersion: executionPlanSchemaVersion, ConfigPath: releaseconfig.ManifestPath,
 		VersionGroups: []planVersionGroup{}, Targets: []planTarget{}}
 	if checkConfig {
-		plan, err = s.freezeExecutionPlan(ctx, appID, pf.RepoRoot, selectedTargets)
+		plan, err = s.planFromConfig(ctx, pf.config, pf.RepoRoot, selectedTargets)
 		if err != nil {
 			return nil, err
 		}
@@ -125,6 +123,18 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 	plan.CandidateID = candidateView.ID
 	plan.CandidateFingerprint = candidateView.Fingerprint
 	plan.CandidateTreeHash = candidateView.TreeHash
+	plan.Sync = candidateView.Sync
+	if plan.Sync != nil {
+		if !pushRemote || !createTag || plan.Sync.LocalHead != pf.HeadSHA {
+			return nil, syncStale()
+		}
+		if err := s.verifyReleaseSync(ctx, &store.ReleaseRun{RepoRoot: pf.RepoRoot, RemoteName: pf.RemoteName, Branch: pf.Branch}, plan.Sync); err != nil {
+			return nil, err
+		}
+		if err := plan.Sync.apply(pf); err != nil {
+			return nil, err
+		}
+	}
 	plan.Intent = intent
 	plan.SkipChecks = req.SkipChecks
 	if plan.SkipChecks {
@@ -194,6 +204,9 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 			if readErr != nil {
 				return nil, &Error{Code: "version_file_invalid", Message: readErr.Error()}
 			}
+			if plan.Sync != nil {
+				references = plan.Sync.withReferenceVersions(group.ID, references)
+			}
 			prefix := strings.TrimSpace(group.TagPrefix)
 			if prefix == "" {
 				prefix = group.ID
@@ -229,10 +242,6 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 			}
 			tag := "v" + version
 			if plan.NamespacedTags {
-				prefix := strings.TrimSpace(group.TagPrefix)
-				if prefix == "" {
-					prefix = group.ID
-				}
 				tag = prefix + "/v" + version
 			}
 			name := group.Name
@@ -256,6 +265,9 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 		for _, file := range pf.VersionFiles {
 			versionReferences = append(versionReferences, pf.CurrentVersions[file])
 		}
+		if plan.Sync != nil {
+			versionReferences = plan.Sync.withReferenceVersions("repository", versionReferences)
+		}
 		version := req.TargetVersion
 		if requested, ok := requestedVersions["repository"]; ok {
 			version = requested
@@ -275,7 +287,7 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 	if !createTag && len(plan.Targets) > 0 {
 		// No Tag/version write is requested, but commands and artifact patterns
 		// still need the current version from the accepted build source.
-		releaseVersions, err = s.freezeCurrentTargetVersions(plan)
+		releaseVersions, err = s.freezeCurrentTargetVersions(ctx, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -297,9 +309,6 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 	if len(releaseVersions) > 0 {
 		targetVersion, tag = releaseVersions[0].TargetVersion, releaseVersions[0].TagName
 	}
-	if !s.reserve(pf.RepoRoot) {
-		return nil, &Error{Code: "release_in_progress", Message: "该仓库已有发布任务正在执行"}
-	}
 	message := strings.TrimSpace(req.CommitMessage)
 	if message == "" {
 		if createTag {
@@ -308,26 +317,36 @@ func (s *Service) Start(ctx context.Context, appID string, req CreateRequest) (*
 			message = "chore: publish updates"
 		}
 	}
+	if pushRemote {
+		urls, problem := s.pushDestinations(ctx, pf.RepoRoot, pf.RemoteName)
+		if problem != nil {
+			return nil, problem
+		}
+		plan.PushDestinationsHash = pushDestinationsHash(urls)
+		if plan.Sync != nil && plan.PushDestinationsHash != plan.Sync.Destinations {
+			return nil, destinationChanged()
+		}
+	}
 	planJSON, err := plan.marshal()
 	if err != nil {
-		s.release(pf.RepoRoot)
 		return nil, &Error{Code: "execution_plan_invalid", Message: "无法冻结发布执行计划"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	run := &store.ReleaseRun{ID: app.NewRunID(), AppID: appID, RepoRoot: pf.RepoRoot, Branch: pf.Branch,
 		RemoteName: pf.RemoteName, TargetVersion: targetVersion, TagName: tag, CreateTag: createTag, PushRemote: pushRemote, Versions: releaseVersions,
 		SelectedTargets: selectedTargets, ExecutionPlan: planJSON, Status: "queued",
 		Stage: "preparing", StatusFingerprint: pf.StatusFingerprint, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	jobCtx, done := s.runContext(run.ID)
 	if err := s.store.CreateReleaseRun(run); err != nil {
-		s.release(pf.RepoRoot)
+		done()
 		return nil, err
 	}
-	if err := s.store.CreateReleaseTargetRuns(run.ID, selectedTargets); err != nil {
-		s.release(pf.RepoRoot)
-		_ = s.store.UpdateReleaseRun(run.ID, "failed", "preparing", "", "target_state_failed", err.Error(), true)
-		return nil, err
-	}
-	profile = pf.Profile
-	go s.execute(run, pf, selected, message, profile.PreReleaseCommand)
+	// Commit identifiers change in the worker, never in the HTTP response.
+	workerOwnsRepo = true
+	worker := *run
+	go s.execute(jobCtx, done, &worker, pf, selected, message, pf.Profile.PreReleaseCommand)
 	return run, nil
 }
 

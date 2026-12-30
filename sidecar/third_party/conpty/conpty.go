@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -67,9 +68,9 @@ func (h *handleIO) Close() error {
 }
 
 type ConPty struct {
-	hpc                          _HPCON
-	pi                           *windows.ProcessInformation
-	ptyIn, ptyOut, cmdIn, cmdOut *handleIO
+	hpc           _HPCON
+	pi            *windows.ProcessInformation
+	cmdIn, cmdOut *handleIO
 }
 
 func win32ClosePseudoConsole(hPc _HPCON) {
@@ -236,12 +237,42 @@ func closeHandles(handles ...windows.Handle) error {
 
 // Close all open handles and terminate the process.
 func (cpty *ConPty) Close() error {
-	// there is no return code
-	win32ClosePseudoConsole(cpty.hpc)
+	return cpty.CloseWithDrain(nil, 0)
+}
+
+// CloseWithDrain keeps the read end available for the terminal's final output.
+// ClosePseudoConsole can wait for the reader on older Windows versions and
+// return before the final write on newer versions. Bound both waits together.
+func (cpty *ConPty) CloseWithDrain(outputDone <-chan struct{}, timeout time.Duration) error {
+	var err error
+	if outputDone == nil {
+		win32ClosePseudoConsole(cpty.hpc)
+	} else {
+		closed := make(chan struct{})
+		go func() {
+			win32ClosePseudoConsole(cpty.hpc)
+			close(closed)
+		}()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for closed != nil || outputDone != nil {
+			select {
+			case <-closed:
+				closed = nil
+			case <-outputDone:
+				outputDone = nil
+			case <-timer.C:
+				err = errors.New("timed out draining ConPTY output")
+				closed, outputDone = nil, nil
+			}
+		}
+	}
 	// os.File coordinates Close with in-flight I/O; raw CloseHandle can race
 	// the output reader and access a closed (or reused) Windows handle.
-	err := closeHandles(cpty.pi.Process, cpty.pi.Thread)
-	for _, pipe := range []*handleIO{cpty.ptyIn, cpty.ptyOut, cpty.cmdIn, cpty.cmdOut} {
+	if e := closeHandles(cpty.pi.Process, cpty.pi.Thread); err == nil {
+		err = e
+	}
+	for _, pipe := range []*handleIO{cpty.cmdIn, cpty.cmdOut} {
 		if e := pipe.Close(); err == nil {
 			err = e
 		}
@@ -363,11 +394,12 @@ func Start(commandLine string, options ...ConPtyOption) (*ConPty, error) {
 		return nil, fmt.Errorf("Failed to create console process: %v", err)
 	}
 
+	// The console has its own references. Keeping our write end open would
+	// prevent the output reader from ever seeing EOF.
+	closeHandles(ptyIn, ptyOut)
 	cpty := &ConPty{
 		hpc:    hPc,
 		pi:     pi,
-		ptyIn:  &handleIO{os.NewFile(uintptr(ptyIn), "conpty-pty-in")},
-		ptyOut: &handleIO{os.NewFile(uintptr(ptyOut), "conpty-pty-out")},
 		cmdIn:  &handleIO{os.NewFile(uintptr(cmdIn), "conpty-cmd-in")},
 		cmdOut: &handleIO{os.NewFile(uintptr(cmdOut), "conpty-cmd-out")},
 	}

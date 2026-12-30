@@ -24,24 +24,21 @@ func (s *Store) SealLocalBuildArtifacts(runID, targetID string, manifest []byte)
 	// manifest is the API visibility boundary, including an identical replay.
 	// Keep both operations on tx: Store has one DB connection, so a nested
 	// s.db query would block while this transaction owns that connection.
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO local_build_artifacts(release_run_id,target_id,manifest_json,manifest_sha256)
+	return s.withTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO local_build_artifacts(release_run_id,target_id,manifest_json,manifest_sha256)
 	 VALUES(?,?,?,?) ON CONFLICT(release_run_id,target_id) DO NOTHING`, runID, targetID, string(manifest), digest)
-	if err != nil {
-		return err
-	}
-	var actual string
-	if err = tx.QueryRow(`SELECT manifest_sha256 FROM local_build_artifacts WHERE release_run_id=? AND target_id=?`, runID, targetID).Scan(&actual); err != nil {
-		return err
-	}
-	if actual != digest {
-		return fmt.Errorf("local_manifest_conflict: 已保存的本地产物清单不能修改")
-	}
-	return tx.Commit()
+		if err != nil {
+			return err
+		}
+		var actual string
+		if err = tx.QueryRow(`SELECT manifest_sha256 FROM local_build_artifacts WHERE release_run_id=? AND target_id=?`, runID, targetID).Scan(&actual); err != nil {
+			return err
+		}
+		if actual != digest {
+			return fmt.Errorf("local_manifest_conflict: 已保存的本地产物清单不能修改")
+		}
+		return nil
+	})
 }
 
 func (s *Store) LocalBuildArtifactManifests(runID string) ([]*LocalBuildArtifacts, error) {

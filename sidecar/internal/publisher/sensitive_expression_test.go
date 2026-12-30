@@ -51,6 +51,30 @@ func TestSensitiveQuotedLiteralsStillBlockedAndRedacted(t *testing.T) {
 	}
 }
 
+func TestSensitiveFixtureTemplatesAndRedactionAssertions(t *testing.T) {
+	for _, value := range []string{"@ByteArray({derived_hash})", "fixture-${name}-${id}", "New-password-123"} {
+		found := scanSensitiveFile("backend/tests/test_headers.py", []byte("secret = '"+value+"'"))
+		if len(found) != 1 || found[0].Kind != "credential-literal-review" {
+			t.Errorf("expected a review warning for fixture %q", value)
+		}
+	}
+	for _, tail := range []string{"\n    self.assertNotIn(secret_auth, logs)", "\n    self.assertNotIn(other, logs)", "\n    def another(self):\n        self.assertNotIn(secret_auth, logs)"} {
+		got := scanSensitiveFile("tests/test_headers.py", []byte("secret_auth = 'SECRET_HEADER_DO_NOT_LEAK_123'"+tail))
+		review := strings.HasPrefix(tail, "\n    self.assertNotIn(secret_auth,")
+		if len(got) != 1 || (got[0].Kind == "credential-literal-review") != review {
+			t.Errorf("classification did not match redaction assertion: %v", got)
+		}
+	}
+	for _, value := range []string{"@ByteArray({q})-A7mQ9vB2nL5pR8sT6xY3z", "fixture-${user}-A7mQ9vB2nL5pR8sT6xY3z", "NEW_SECRET_TEST_A7mQ9vB2nL5pR8sT6xY3z_123"} {
+		if got := scanSensitiveFile("tests/test_example.py", []byte("TOKEN = '"+value+"'")); len(got) == 0 || got[0].Kind != "secret-assignment" {
+			t.Error("opaque credential accepted")
+		}
+	}
+	if got := scanSensitiveFile("production.py", []byte("SECRET = 'New-password-123'")); len(got) == 0 || got[0].Kind != "secret-assignment" {
+		t.Error("test-only classification applied to production")
+	}
+}
+
 func TestSensitiveConfidencePreservesWarningsAndBlocking(t *testing.T) {
 	for _, value := range []string{"a-long-random-production-secret-key-123456789", "测试消息包含token12345"} {
 		got := scanSensitiveFile("tests/test_config.py", []byte("SECRET = '"+value+"'\n"))
@@ -122,7 +146,7 @@ func TestCandidateCredentialWarningsAllowCodeSubmission(t *testing.T) {
 	}
 }
 
-func TestUntrackedReportsStayLocalWithManualOverride(t *testing.T) {
+func TestReportsStayLocalWithManualOverride(t *testing.T) {
 	root := t.TempDir()
 	name := "reports/releases/preflight-20260915/snapshot/src/main.ts"
 	writeTestFile(t, filepath.Join(root, filepath.FromSlash(name)), "export const value=1\n")
@@ -141,7 +165,11 @@ func TestUntrackedReportsStayLocalWithManualOverride(t *testing.T) {
 	}
 	change.Tracked = true
 	change.Status = " M"
-	if tracked := classifyOne(root, change, nil); !tracked.SelectedDefault {
-		t.Fatal("tracked report changes must remain included")
+	tracked := classifyOne(root, change, nil)
+	if tracked.SelectedDefault || tracked.Category != CategoryLocal || !tracked.BaselineKept {
+		t.Fatal("tracked report changes must remain local without removing the saved version")
+	}
+	if !applyManualDecision(tracked, ManualDecision{Path: name, ContentFingerprint: tracked.ContentFingerprint, Decision: DecisionInclude}).SelectedDefault {
+		t.Fatal("manual inclusion of tracked changes lost")
 	}
 }

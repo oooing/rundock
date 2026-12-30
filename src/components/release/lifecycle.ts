@@ -11,6 +11,16 @@ export function installLifecycle(ctx: ReleaseContext) {
         () => JSON.stringify(Object.entries(ctx.targetChoices.value).map(([id, choice]) => [id, choice.selected]))], ctx.rememberPreferences);
     watch(ctx.checksEnabled, () => { if (ctx.profileReady.value) ctx.editedReleaseOptions.add('checks'); }, { flush: 'sync' });
     watch(ctx.gitOnly, ctx.applySyncPolicy);
+    watch(ctx.currentCandidateSignature, () => {
+        ctx.mergeReview.value = null;
+        if (ctx.checkingCandidate.value || ctx.publishing.value || ctx.submissionUncertain.value) return;
+        if (ctx.errorCode.value.startsWith('release_sync_') || ctx.errorCode.value === 'release_scope_changed') {
+            ctx.error.value = '';
+            ctx.errorCode.value = '';
+        }
+        if (ctx.candidate.value?.sync && ctx.candidateStale.value)
+            ctx.versionPlanNotice.value = '';
+    });
     watch(ctx.pushRemote, () => {
         if (ctx.errorCode.value.startsWith('remote_') || ctx.errorCode.value === 'fetch_failed') {
             ctx.error.value = '';
@@ -58,8 +68,7 @@ export function installLifecycle(ctx: ReleaseContext) {
             clearTimeout(ctx.candidatePoll);
         if (ctx.activeRun.value?.status === 'succeeded')
             rememberReleaseSession({ appId: ctx.props.app.id });
-        if (ctx.pollTimer)
-            clearTimeout(ctx.pollTimer);
+        ctx.stopPoll();
         if (ctx.preferenceTimer) {
             clearTimeout(ctx.preferenceTimer);
             ctx.saveRememberedPreferences();

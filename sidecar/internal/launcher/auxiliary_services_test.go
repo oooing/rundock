@@ -45,9 +45,9 @@ func TestWorkerHotReloadRetiresOnlyAuxiliaryAndStillAlertsBackendFailure(t *test
 	frontPort, backPort, oldPort := port(frontend), port(backend), port(worker)
 	l, rt := healthTestLauncher(t)
 	rt.RootPID = os.Getpid()
-	l.AuxiliaryServiceProcesses = func(map[int]uint64) map[int]bool { return map[int]bool{os.Getpid(): true} }
+	l.ClassifyServiceProcesses = func(map[int]uint64) (map[int]bool, map[int]bool) { return map[int]bool{os.Getpid(): true}, nil }
 	hints := map[int]bool{frontPort: true, backPort: true}
-	discover := func() { l.discoverServices(rt.AppID, rt, nil, nil, nil, hints, map[int]int{}, nil, 1, nil) }
+	discover := func() { l.discoverServices(rt.AppID, rt, nil, nil, nil, hints, nil, 1, nil) }
 	checks := map[string]*serviceHealthCheck{}
 	tick := func(at time.Time) { l.recheckAndAggregate(rt.AppID, rt, nil, checks, at, nil) }
 	discover()

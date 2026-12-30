@@ -27,7 +27,7 @@ async function toggle(id: string, enabled: boolean) {
 <template>
   <details class="managed-ignores">
     <summary>{{tr('长期忽略')}} <span>{{tr('{0} 类',[enabledCount])}}</span></summary>
-    <p class="ignore-help">{{tr('已写入 .gitignore，不删除文件，不改变已跟踪文件。')}}</p>
+    <p class="ignore-help">{{policy.managed ? tr('已写入 .gitignore，不删除文件，不改变已跟踪文件。') : tr('仅在选择长期忽略后写入 .gitignore，保留已有规则和文件。')}}</p>
     <div v-for="group in policy.groups" :key="group.id" class="managed-ignore-row">
       <div class="ignore-label"><strong>{{labels[group.id]}}</strong><span>{{hints[group.id]}}</span></div>
       <span class="ignore-state">{{group.enabled ? tr('已忽略') : tr('可选择')}}</span>

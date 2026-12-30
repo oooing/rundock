@@ -4,44 +4,34 @@ import type { WSMessage } from '@/types'
 
 type Handler = (msg: WSMessage) => void
 
-class WSClient {
+export class WSClient {
+  constructor(private readonly query: string) {}
+
   private ws: WebSocket | null = null
   private handlers = new Set<Handler>()
   private reconnectTimer: number | null = null
-  private shouldReconnect = true
-  private alive = false
-
-  get isConnected() {
-    return this.alive
-  }
 
   connect() {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return
     }
-    this.shouldReconnect = true
-    this.open()
-  }
-
-  private open() {
+    this.cancelReconnect()
+    let ws: WebSocket
     try {
-      this.ws = new WebSocket(getWsURL())
+      ws = new WebSocket(`${getWsURL()}?${this.query}`)
     } catch {
       this.scheduleReconnect()
       return
     }
-    this.ws.onopen = () => {
-      this.alive = true
+    this.ws = ws
+    ws.onclose = () => {
+      if (this.ws !== ws) return
+      this.ws = null
+      this.scheduleReconnect()
     }
-    this.ws.onclose = () => {
-      this.alive = false
-      if (this.shouldReconnect) this.scheduleReconnect()
-    }
-    this.ws.onerror = () => {
-      // 关闭会触发 onclose -> 重连
-      this.ws?.close()
-    }
-    this.ws.onmessage = (ev) => {
+    ws.onerror = () => ws.close()
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws) return
       try {
         const msg = JSON.parse(ev.data) as WSMessage
         this.handlers.forEach((h) => h(msg))
@@ -55,19 +45,22 @@ class WSClient {
     if (this.reconnectTimer != null) return
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null
-      this.open()
+      this.connect()
     }, 2000)
   }
 
-  disconnect() {
-    this.shouldReconnect = false
+  private cancelReconnect() {
     if (this.reconnectTimer != null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
-    this.ws?.close()
+  }
+
+  disconnect() {
+    this.cancelReconnect()
+    const ws = this.ws
     this.ws = null
-    this.alive = false
+    ws?.close()
   }
 
   on(handler: Handler): () => void {
@@ -76,4 +69,4 @@ class WSClient {
   }
 }
 
-export const wsClient = new WSClient()
+export const wsClient = new WSClient('scope=dashboard')

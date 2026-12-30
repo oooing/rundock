@@ -57,6 +57,10 @@ func TestCloudDispatchE2E(t *testing.T) {
 	defer func() {
 		raw, _ := json.MarshalIndent(map[string]any{"passed": !t.Failed(), "boundary": "real Git, candidates and SQLite; simulated Actions API", "scenarios": evidence}, "", "  ")
 		if dir := os.Getenv("RUNDOCK_DELIVERY_EVIDENCE"); dir != "" {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Error(err)
+				return
+			}
 			if err := os.WriteFile(filepath.Join(dir, "cloud-dispatch-e2e.json"), raw, 0600); err != nil {
 				t.Error(err)
 			}

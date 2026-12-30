@@ -1,41 +1,14 @@
-<script lang="ts">
-import { reactive } from 'vue'
-
-const PROJECT_NOTES_STORAGE_KEY = 'rundock.ui.projectNotes'
-function readProjectNotes(): Record<string, string> {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(PROJECT_NOTES_STORAGE_KEY) || 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const clean: Record<string, string> = {}
-    for (const [key, value] of Object.entries(raw)) {
-      if (typeof value === 'string' && value.trim()) clean[key] = value.trim()
-    }
-    return clean
-  } catch {
-    return {}
-  }
-}
-const projectNotes = reactive<Record<string, string>>(readProjectNotes())
-function saveProjectNote(appId: string, note: string) {
-  const trimmed = note.trim()
-  if (trimmed) projectNotes[appId] = trimmed
-  else delete projectNotes[appId]
-  try {
-    window.localStorage.setItem(PROJECT_NOTES_STORAGE_KEY, JSON.stringify(projectNotes))
-  } catch {
-    /* Storage unavailable: keep session-only note without blocking UI. */
-  }
-}
-</script>
-
 <script setup lang="ts">
 import { tr } from '@/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
+import { useCardEditor, useProjectNote } from '@/composables/useCardEditor'
+import { useCardMenus } from '@/composables/useCardMenus'
 import type { AppView, CloudBuildStatus, Group, ServiceRole } from '@/types'
 import type { CardGitSummary } from '@/utils/cardGit'
 import { useAppsStore } from '@/stores/apps'
-import { normalizeExternalUrl, quickLinksFor, saveQuickLinks } from '@/stores/quickLinks'
+import { MAX_QUICK_LINKS, quickLinkIcon, quickLinksFor, suggestLinkIcon } from '@/stores/quickLinks'
+import QuickLinksDialog from './QuickLinksDialog.vue'
 import UiIcon from '@/components/UiIcon.vue'
 import { CARD_COLOR_PALETTE, getCardVisualStyle, normalizeHexColor } from '@/utils/cardColors'
 import { runningEffect, startingEffect } from '@/stores/motion'
@@ -90,82 +63,15 @@ const ROLE_META = computed<Record<ServiceRole, { icon: string; label: string }>>
 }))
 const ROLE_OPTIONS: ServiceRole[] = ['frontend', 'backend', 'database', 'unknown']
 
-// 当前展开切换菜单的 service id（null = 无）
-const roleMenuOpen = ref<string | null>(null)
-const roleMenuStyle = ref<Record<string, string>>({})
-const cardElement = ref<HTMLElement | null>(null)
-const manageDetails = ref<HTMLDetailsElement | null>(null)
-const manageSummary = ref<HTMLElement | null>(null)
-type CopyTarget = 'startup' | 'directory'
-type CopyState = 'idle' | 'copying' | 'copied' | 'failed'
-const pathCopyState = ref<Record<CopyTarget, CopyState>>({ startup: 'idle', directory: 'idle' })
-const manualPath = ref<HTMLTextAreaElement | null>(null)
-const manualDirectoryPath = ref<HTMLTextAreaElement | null>(null)
-const pathCopyRevision = { startup: 0, directory: 0 }
-const projectDirectory = computed(() => {
-  if (a.value.cwd) return a.value.cwd
-  // Match open-dir's fallback to the startup script's parent directory.
-  const script = a.value.entryScript || ''
-  const separator = Math.max(script.lastIndexOf('/'), script.lastIndexOf('\\'))
-  if (separator < 0) return ''
-  if (separator === 0 || (separator === 2 && script[1] === ':')) return script.slice(0, separator + 1)
-  return script.slice(0, separator)
-})
+const {
+  cardElement, manageDetails, manageSummary, manualPath, manualDirectoryPath,
+  projectDirectory, pathCopyState, copyPath, roleMenuOpen, roleMenuStyle, toggleRoleMenu,
+  colorMenuOpen, closeMenus, onManageToggle, onEscape, onMenuFocusOut,
+} = useCardMenus(a)
 
-function resetPathCopy() {
-  for (const target of ['startup', 'directory'] as const) {
-    pathCopyRevision[target]++
-    pathCopyState.value[target] = 'idle'
-  }
-}
-watch(() => [a.value.entryScript, a.value.cwd], resetPathCopy)
-onBeforeUnmount(resetPathCopy)
-
-async function copyPath(target: CopyTarget) {
-  const path = target === 'directory' ? projectDirectory.value : a.value.entryScript
-  if (!path || pathCopyState.value[target] === 'copying') return
-  const revision = ++pathCopyRevision[target]
-  pathCopyState.value[target] = 'copying'
-  try {
-    await navigator.clipboard.writeText(path)
-    if (revision === pathCopyRevision[target]) pathCopyState.value[target] = 'copied'
-  } catch {
-    if (revision !== pathCopyRevision[target]) return
-    pathCopyState.value[target] = 'failed'
-    await nextTick()
-    if (revision === pathCopyRevision[target]) {
-      const field = target === 'directory' ? manualDirectoryPath.value : manualPath.value
-      field?.focus()
-      field?.select()
-    }
-  }
-}
-
-const nameInput = ref<HTMLInputElement | null>(null)
-const nameButton = ref<HTMLButtonElement | null>(null)
-let roleTrigger: HTMLButtonElement | null = null
 // role 可能为 undefined（老数据/未填充），默认回退到 unknown，避免 ROLE_META[undefined] 崩溃。
 function roleMeta(role?: ServiceRole) {
-  return ROLE_META.value[role ?? 'unknown']
-}
-async function toggleRoleMenu(svcId: string, event: MouseEvent) {
-  const opening = roleMenuOpen.value !== svcId
-  closeMenus()
-  if (!opening) return
-  roleTrigger = event.currentTarget as HTMLButtonElement
-  const anchor = roleTrigger.getBoundingClientRect()
-  roleMenuStyle.value = { left: `${anchor.left}px`, top: `${anchor.bottom + 5}px` }
-  roleMenuOpen.value = svcId
-  await nextTick()
-  const menu = cardElement.value?.querySelector<HTMLElement>('.role-menu')
-  if (menu) {
-    const bounds = menu.getBoundingClientRect()
-    roleMenuStyle.value = {
-      left: `${Math.max(8, Math.min(anchor.left, document.documentElement.clientWidth - bounds.width - 8))}px`,
-      top: `${Math.max(8, anchor.bottom + 5 + bounds.height <= window.innerHeight - 8 ? anchor.bottom + 5 : anchor.top - bounds.height - 5)}px`,
-    }
-    menu.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true })
-  }
+  return (role && ROLE_META.value[role]) || ROLE_META.value.unknown
 }
 function pickRole(svcId: string, role: ServiceRole) {
   closeMenus(true)
@@ -176,120 +82,18 @@ function reidentify(svcId: string) {
   emit('reidentify', a.value.id, svcId)
 }
 
-function closeMenus(restoreFocus = false) {
-  const wasRoleOpen = !!roleMenuOpen.value
-  const wasManageOpen = !!manageDetails.value?.open
-  roleMenuOpen.value = null
-  colorMenuOpen.value = false
-  linksMenuOpen.value = false
-  if (manageDetails.value) manageDetails.value.open = false
-  if (restoreFocus) {
-    if (wasRoleOpen) roleTrigger?.focus()
-    else if (wasManageOpen) manageSummary.value?.focus()
-  }
-}
-function onEscape(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || (!roleMenuOpen.value && !manageDetails.value?.open)) return
-  event.preventDefault()
-  event.stopPropagation()
-  closeMenus(true)
-}
-function onOutsidePointer(event: PointerEvent) {
-  const target = event.target as Node
-  if (roleMenuOpen.value && !cardElement.value?.querySelector('.role-menu')?.contains(target) && !roleTrigger?.contains(target)) closeMenus()
-  if (manageDetails.value?.open && !manageDetails.value.contains(target)) closeMenus()
-}
-function onMenuFocusOut(event: FocusEvent) {
-  const container = event.currentTarget as HTMLElement
-  if (!event.relatedTarget || container.contains(event.relatedTarget as Node)) return
-  closeMenus()
-}
-function onManageToggle() {
-  if (manageDetails.value?.open) roleMenuOpen.value = null
-  else {
-    colorMenuOpen.value = false
-    linksMenuOpen.value = false
-    resetPathCopy()
-  }
-}
-function onPageScroll(event: Event) {
-  if (roleMenuOpen.value && !cardElement.value?.querySelector('.role-menu')?.contains(event.target as Node)) closeMenus()
-}
-function onResize() { closeMenus() }
-onMounted(() => {
-  document.addEventListener('pointerdown', onOutsidePointer)
-  document.addEventListener('scroll', onPageScroll, true)
-  window.addEventListener('resize', onResize)
-})
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onOutsidePointer)
-  document.removeEventListener('scroll', onPageScroll, true)
-  window.removeEventListener('resize', onResize)
-})
+const {
+  editing: editingName, draft: nameDraft, input: nameInput, button: nameButton,
+  start: startRename, commit: commitRename, cancel: cancelRename,
+} = useCardEditor(() => a.value.name, name => {
+  if (name && name !== a.value.name) emit('rename', a.value.id, name)
+}, closeMenus)
 
-// 服务列表变化时，若当前打开菜单的 service 已不存在，则关闭菜单并清除幻影遮罩。
-watch(
-  () => a.value.services?.map((s) => s.id),
-  (ids) => {
-    if (roleMenuOpen.value && ids && !ids.includes(roleMenuOpen.value)) {
-      roleMenuOpen.value = null
-    }
-  }
-)
-
-// 重命名
-const editingName = ref(false)
-const nameDraft = ref('')
-async function startRename() {
-  closeMenus()
-  nameDraft.value = a.value.name
-  editingName.value = true
-  await nextTick()
-  nameInput.value?.focus()
-  nameInput.value?.select()
-}
-async function commitRename(restoreFocus = false) {
-  if (!editingName.value) return
-  const n = nameDraft.value.trim()
-  if (n && n !== a.value.name) {
-    emit('rename', a.value.id, n)
-  }
-  editingName.value = false
-  if (restoreFocus) { await nextTick(); nameButton.value?.focus() }
-}
-async function cancelRename() {
-  nameDraft.value = a.value.name
-  editingName.value = false
-  await nextTick()
-  nameButton.value?.focus()
-}
-
-// 一句话用途 / 工作便签（设备本地轻量持久化）
-const editingNote = ref(false)
-const noteDraft = ref('')
-const noteInput = ref<HTMLInputElement | null>(null)
-const noteButton = ref<HTMLButtonElement | null>(null)
-const currentNote = computed(() => projectNotes[a.value.id] || '')
-async function startNoteEdit() {
-  closeMenus()
-  noteDraft.value = currentNote.value
-  editingNote.value = true
-  await nextTick()
-  noteInput.value?.focus()
-  noteInput.value?.select()
-}
-async function commitNote(restoreFocus = false) {
-  if (!editingNote.value) return
-  saveProjectNote(a.value.id, noteDraft.value)
-  editingNote.value = false
-  if (restoreFocus) { await nextTick(); noteButton.value?.focus() }
-}
-async function cancelNote() {
-  noteDraft.value = currentNote.value
-  editingNote.value = false
-  await nextTick()
-  noteButton.value?.focus()
-}
+const { currentNote, saveNote } = useProjectNote(a)
+const {
+  editing: editingNote, draft: noteDraft, input: noteInput, button: noteButton,
+  start: startNoteEdit, commit: commitNote, cancel: cancelNote,
+} = useCardEditor(() => currentNote.value, saveNote, closeMenus)
 
 const isActive = computed(
   () => ['starting', 'running', 'degraded', 'stopping'].includes(a.value.status)
@@ -307,13 +111,6 @@ function healthText(h: string): string {
 
 const sortedServices = computed(() => cardServices(a.value))
 const serviceDetails = computed(() => cardServiceDetails(a.value))
-// Only current services with page evidence can supply the open-page action.
-// Saved shortcuts and lastUrl alone are not proof of a live project page.
-const primaryBrowserURL = computed(() => {
-  if (!['starting', 'running', 'degraded'].includes(a.value.status)) return ''
-  const entries = sortedServices.value.filter(svc => svc.statusScope !== 'auxiliary').map(browserEntry).filter(Boolean)
-  return entries.find(url => url === a.value.lastUrl) || entries[0] || ''
-})
 const serviceState = (svc: ReturnType<typeof cardServices>[number]) => a.value.runtimeCheck?.state === 'running' && svc.source === 'current' ? tr('正在监听') : svc.source === 'current'
   ? healthText(svc.health) : svc.source === 'history' ? tr('上次发现') : tr('配置端口')
 
@@ -330,110 +127,36 @@ const hasMetaContent = computed(() =>
 const isIdleEmpty = computed(() => statusState.value === 'stopped' && !hasMetaContent.value)
 const isStageIdle = computed(() => cardDesign.value === 'icon' && isIdleEmpty.value)
 
-// ===== Git 摘要与直达外链胶囊 =====
+// ===== Git 摘要与项目链接 =====
 const gitVersion = computed(() => props.gitSummary?.version || '')
 const gitDirtyCount = computed(() => props.gitSummary?.dirtyCount || 0)
 
-interface DisplayQuickLink {
-  id: string
-  name: string
-  url: string
-  icon: 'github' | 'globe'
-  auto: boolean
-}
-
 const customQuickLinks = computed(() => quickLinksFor(a.value))
-const displayQuickLinks = computed<DisplayQuickLink[]>(() => {
-  const items: DisplayQuickLink[] = []
-  const seen = new Set<string>()
-  const repoUrl = props.gitSummary?.repoUrl || ''
+const displayQuickLinks = computed(() => {
+  const items = customQuickLinks.value.slice(0, MAX_QUICK_LINKS).map(link => ({
+    id: link.id, name: link.name, url: link.url, icon: quickLinkIcon(link),
+  }))
+  const repoUrl = props.gitSummary?.repoUrl
   if (repoUrl) {
-    const key = repoUrl.replace(/\/+$/, '').toLowerCase()
-    seen.add(key)
-    items.push({
+    const key = repoUrl.replace(/\/+$/, '')
+    const duplicate = items.findIndex(item => item.url.replace(/\/+$/, '') === key)
+    if (duplicate >= 0) items.push(...items.splice(duplicate, 1))
+    else items.push({
       id: 'auto-repo',
       name: tr(props.gitSummary?.repoLabel || '代码仓库'),
       url: repoUrl,
-      icon: /github\.com/i.test(repoUrl) ? 'github' : 'globe',
-      auto: true,
-    })
-  }
-  for (const item of customQuickLinks.value) {
-    const key = item.url.replace(/\/+$/, '').toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    items.push({
-      id: item.id,
-      name: item.name,
-      url: item.url,
-      icon: /github\.com/i.test(item.url) ? 'github' : 'globe',
-      auto: false,
+      icon: suggestLinkIcon('', repoUrl) === 'github' ? 'github' : 'code',
     })
   }
   return items
 })
 
-const linksMenuOpen = ref(false)
-const addingInlineLink = ref(false)
-const linkNameDraft = ref('')
-const linkUrlDraft = ref('')
-const linkError = ref('')
-const savingLink = ref(false)
-const linkNameInput = ref<HTMLInputElement | null>(null)
+const linkDialog = ref<'create' | 'manage' | null>(null)
+function openLinks(mode: 'create' | 'manage') {
+  closeMenus(true)
+  linkDialog.value = mode
+}
 
-function toggleLinksMenu() {
-  linksMenuOpen.value = !linksMenuOpen.value
-  linkError.value = ''
-}
-async function openInlineLinkAdd() {
-  closeMenus()
-  addingInlineLink.value = true
-  linkNameDraft.value = ''
-  linkUrlDraft.value = ''
-  linkError.value = ''
-  await nextTick()
-  linkNameInput.value?.focus()
-}
-function closeInlineLinkAdd() {
-  addingInlineLink.value = false
-  linkError.value = ''
-}
-async function submitQuickLink() {
-  if (savingLink.value) return
-  const normalizedUrl = normalizeExternalUrl(linkUrlDraft.value)
-  if (!normalizedUrl) {
-    linkError.value = tr('请输入有效的 http/https 网址')
-    return
-  }
-  let name = linkNameDraft.value.trim()
-  if (!name) {
-    try { name = new URL(normalizedUrl).hostname.replace(/^www\./, '') } catch { name = normalizedUrl }
-  }
-  savingLink.value = true
-  try {
-    const id = `ql-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    await saveQuickLinks(a.value, current => [...current, { id, name, url: normalizedUrl }])
-    linkNameDraft.value = ''
-    linkUrlDraft.value = ''
-    closeInlineLinkAdd()
-  } catch {
-    linkError.value = tr('外链未保存，请重试。')
-  } finally {
-    savingLink.value = false
-  }
-}
-async function deleteQuickLinkItem(linkId: string) {
-  if (savingLink.value) return
-  savingLink.value = true
-  linkError.value = ''
-  try {
-    await saveQuickLinks(a.value, current => current.filter(link => link.id !== linkId))
-  } catch {
-    linkError.value = tr('外链未删除，请重试。')
-  } finally {
-    savingLink.value = false
-  }
-}
 function openQuickLink(url: string) {
   emit('open-external', url)
 }
@@ -445,7 +168,6 @@ function openServiceUrl(url: string) {
 
 // ===== 卡片背景色 =====
 // 只持久化背景色；文字色按背景亮度自动计算（深底浅字 / 浅底深字）。
-const colorMenuOpen = ref(false)
 function toggleColorMenu() {
   colorMenuOpen.value = !colorMenuOpen.value
 }
@@ -486,22 +208,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         </button>
         <ProjectLogo :src="logoURL" :variant="isStageIdle ? 'stage' : 'icon'" />
         <div class="title-block">
-          <div v-if="!editingName" class="name-and-links">
-            <h3><button ref="nameButton" type="button" class="name-trigger" :title="tr('单击修改名称')" @click="startRename">{{ a.name }}</button></h3>
-            <div v-if="!isIdleEmpty && customQuickLinks.length" class="active-links" role="group" :aria-label="tr('直达外链')">
-              <button
-                v-for="link in customQuickLinks"
-                :key="link.id"
-                type="button"
-                class="active-link"
-                :aria-label="tr('打开外链「{0}」', [link.name])"
-                @click.stop="openQuickLink(link.url)"
-              >
-                <UiIcon name="globe" :size="15" />
-                <span class="active-link-label" aria-hidden="true">{{ link.name }}</span>
-              </button>
-            </div>
-          </div>
+          <h3 v-if="!editingName"><button ref="nameButton" type="button" class="name-trigger" :title="tr('单击修改名称')" @click="startRename">{{ a.name }}</button></h3>
           <input v-else ref="nameInput" v-model="nameDraft" class="name-edit" :aria-label="tr('项目名称')" @keydown.enter.prevent="commitRename(true)" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename()" />
           <div v-if="cardDesign === 'watermark' && (gitVersion || gitDirtyCount > 0)" class="git-subline mono">
             <span v-if="gitVersion">{{ gitVersion }}</span>
@@ -549,41 +256,31 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         </button>
       </div>
 
-      <div v-if="addingInlineLink" class="inline-link-form" @keydown.esc.stop.prevent="closeInlineLinkAdd">
-        <div class="inline-link-fields">
-          <input ref="linkNameInput" v-model="linkNameDraft" class="link-input" maxlength="20" :placeholder="tr('名称（如 线上正式站）')" @keydown.enter.prevent="submitQuickLink" />
-          <input v-model="linkUrlDraft" class="link-input mono" :placeholder="tr('网址（如 https://...）')" @keydown.enter.prevent="submitQuickLink" />
-        </div>
-        <div class="inline-link-actions">
-          <span v-if="linkError" class="link-error" role="alert">{{ linkError }}</span>
-          <button type="button" class="link-submit" :disabled="savingLink" @click="submitQuickLink">{{ tr('添加') }}</button>
-          <button type="button" class="link-cancel" :aria-label="tr('关闭')" @click="closeInlineLinkAdd"><UiIcon name="close" :size="12" /></button>
-        </div>
-      </div>
-
-      <div v-else class="quick-links-bar" :class="{ empty: !displayQuickLinks.length, centered: isStageIdle }">
+      <div class="quick-links-bar" :class="{ centered: isStageIdle, compact: displayQuickLinks.length >= 3 }" role="group" :aria-label="tr('链接')">
         <button
           v-for="link in displayQuickLinks"
           :key="link.id"
           type="button"
           class="quick-link-pill"
-          :title="link.url"
+          :title="link.name + ' · ' + link.url"
+          :aria-label="tr('打开链接「{0}」', [link.name])"
           @click.stop="openQuickLink(link.url)"
         >
-          <UiIcon :name="link.icon" :size="12" />
+          <UiIcon :name="link.icon" :size="13" />
           <span class="pill-label">{{ link.name }}</span>
-          <UiIcon name="external-link" :size="11" class="pill-ext" />
         </button>
         <button
+          v-if="customQuickLinks.length < MAX_QUICK_LINKS"
           type="button"
           class="quick-link-add"
           :class="{ compact: displayQuickLinks.length > 0 }"
-          :title="tr('添加外链')"
-          :aria-label="tr('添加外链')"
-          @click.stop="openInlineLinkAdd"
+          :title="tr('新建链接')"
+          :aria-label="tr('新建链接')"
+          aria-haspopup="dialog"
+          @click.stop="openLinks('create')"
         >
           <UiIcon name="plus" :size="12" />
-          <span v-if="!displayQuickLinks.length">{{ tr('添加外链') }}</span>
+          <span v-if="!displayQuickLinks.length">{{ tr('新建链接') }}</span>
         </button>
       </div>
     </div>
@@ -621,28 +318,40 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
       <AppStartupNotice v-else :app="a" :locked="runtimeLocked" :issue="startupIssue" :checking="checkingIssue" @log="emit('log', a.id)" />
     </div>
 
-    <fieldset class="actions" :disabled="operationBusy">
+    <fieldset class="actions" :data-links="isIdleEmpty ? 0 : displayQuickLinks.length" :disabled="operationBusy">
       <div class="run-actions">
-        <button v-if="recoveryLocked" class="recovery-action" disabled><UiIcon name="refresh" :size="14" />{{ statusLabel }}</button>
+        <button v-if="recoveryLocked" class="recovery-action" disabled>{{ statusLabel }}</button>
         <button v-else-if="canInspectConflict" :disabled="checkingIssue" aria-haspopup="dialog" @click="portDialog?.open()">{{ tr(a.runtimeCheck?.state === 'reserved' ? '处理端口问题' : '处理端口占用') }}</button>
-        <button v-else-if="runtimeLocked && (a.runtimeCheck?.state === 'running' || isActive)" aria-haspopup="dialog" @click="restartDialog?.open()"><UiIcon name="refresh" :size="14" />{{ tr('重启') }}</button>
+        <button v-else-if="runtimeLocked && (a.runtimeCheck?.state === 'running' || isActive)" aria-haspopup="dialog" @click="restartDialog?.open()">{{ tr('重启') }}</button>
         <template v-else-if="!runtimeLocked && a.restarting">
-          <button class="stop-btn" disabled><UiIcon name="square" :size="14" />{{ tr('停止') }}</button>
-          <button disabled><UiIcon name="refresh" :size="14" />{{ tr('重启中…') }}</button>
+          <button class="stop-btn" disabled>{{ tr('停止') }}</button>
+          <button disabled>{{ tr('重启中…') }}</button>
         </template>
         <template v-else-if="!runtimeLocked && isActive">
-          <button class="stop-btn" :disabled="appsStore.operationBusy?.[a.id]" @click="emit('stop', a.id)"><UiIcon name="square" :size="14" />{{ tr('停止') }}</button>
-          <button :disabled="appsStore.operationBusy?.[a.id]" @click="emit('restart', a.id)"><UiIcon name="refresh" :size="14" />{{ tr('重启') }}</button>
+          <button class="stop-btn" :disabled="appsStore.operationBusy?.[a.id]" @click="emit('stop', a.id)">{{ tr('停止') }}</button>
+          <button :disabled="appsStore.operationBusy?.[a.id]" @click="emit('restart', a.id)">{{ tr('重启') }}</button>
         </template>
-        <button v-else-if="!runtimeLocked" class="primary launch-primary" :disabled="checkingIssue || appsStore.operationBusy?.[a.id]" @click="emit('start', a.id)"><UiIcon class="play-glyph" :name="a.status === 'failed' ? 'refresh' : 'play'" :size="14" />{{ appsStore.operationBusy?.[a.id] ? tr('正在检查') : a.status === 'failed' ? tr('重新启动') : tr('启动') }}</button>
+        <button v-else-if="!runtimeLocked" class="primary launch-primary" :disabled="checkingIssue || appsStore.operationBusy?.[a.id]" @click="emit('start', a.id)">{{ appsStore.operationBusy?.[a.id] ? tr('正在检查') : a.status === 'failed' ? tr('重新启动') : tr('启动') }}</button>
       </div>
       <div class="utility-actions">
-        <button type="button" class="ghost icon" :disabled="!projectDirectory" :title="tr('打开项目文件夹')" :aria-label="tr('打开项目文件夹')" @click="emit('open-dir', a.id)"><UiIcon name="folder" :size="15" /></button>
-        <button class="ghost icon" :title="tr('查看日志')" :aria-label="tr('查看日志')" @click="emit('log', a.id)"><UiIcon name="log" :size="15" /></button>
-        <button class="ghost icon" :class="{ 'url-ready': !!primaryBrowserURL }" :title="primaryBrowserURL ? tr('打开 URL') : tr('暂无 URL')" :aria-label="tr('打开 URL')" :disabled="!primaryBrowserURL" @click="emit('open-url', a.id, primaryBrowserURL)"><UiIcon name="external-link" :size="15" /></button>
-        <button class="ghost release-btn" :disabled="recoveryLocked" :title="tr('Git 版本发布')" @click="emit('release', a.id)">
-          <UiIcon name="upload" :size="14" />
-          <span>{{ tr('发布') }}</span>
+        <div v-if="!isIdleEmpty && displayQuickLinks.length" class="active-links" role="group" :aria-label="tr('链接')">
+          <button
+            v-for="link in displayQuickLinks"
+            :key="link.id"
+            type="button"
+            class="active-link"
+            :aria-label="tr('打开链接「{0}」', [link.name])"
+            @click.stop="openQuickLink(link.url)"
+          >
+            <UiIcon :name="link.icon" :size="17" />
+            <span class="active-link-label" aria-hidden="true">{{ link.name }}</span>
+          </button>
+        </div>
+        <button type="button" class="ghost icon" :disabled="!projectDirectory" :title="tr('打开项目文件夹')" :aria-label="tr('打开项目文件夹')" @click="emit('open-dir', a.id)">
+          <UiIcon name="folder" :size="17" />
+        </button>
+        <button type="button" class="ghost icon release-btn" :disabled="recoveryLocked" :title="tr('Git 版本发布')" :aria-label="tr('发布')" aria-haspopup="dialog" @click="emit('release', a.id)">
+          <UiIcon name="upload" :size="17" />
         </button>
         <details ref="manageDetails" class="manage" @toggle="onManageToggle" @focusout="onMenuFocusOut">
           <summary ref="manageSummary" :title="tr('更多操作')" :aria-label="tr('更多操作')" :aria-disabled="operationBusy || undefined" @click="operationBusy && $event.preventDefault()"><UiIcon name="more-vertical" :size="17" /></summary>
@@ -686,23 +395,11 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
                 </div>
               </div>
             </details>
+            <button type="button" aria-haspopup="dialog" @click="closeMenus(true); emit('log', a.id)">
+              <UiIcon name="log" :size="15" />{{ tr('查看日志') }}
+            </button>
             <button @click="startRename"><UiIcon name="edit" :size="15" />{{ tr('改名') }}</button>
-            <button :aria-expanded="linksMenuOpen" :aria-controls="`links-${a.id}`" @click="toggleLinksMenu"><UiIcon name="globe" :size="15" />{{ tr('管理直达外链') }}</button>
-            <div v-if="linksMenuOpen" :id="`links-${a.id}`" class="links-menu">
-              <div v-if="customQuickLinks.length" class="links-list">
-                <div v-for="item in customQuickLinks" :key="item.id" class="links-list-row">
-                  <span class="links-list-name" :title="item.url">{{ item.name }}</span>
-                  <button type="button" class="links-del-btn" :disabled="savingLink" :title="tr('删除外链')" :aria-label="tr('删除外链')" @click.stop="deleteQuickLinkItem(item.id)"><UiIcon name="close" :size="13" /></button>
-                </div>
-              </div>
-              <p v-else class="links-empty-hint">{{ tr('暂无自定义外链') }}</p>
-              <div class="links-menu-form">
-                <input v-model="linkNameDraft" class="link-input" maxlength="20" :placeholder="tr('名称（如 线上正式站）')" @keydown.enter.prevent="submitQuickLink" />
-                <input v-model="linkUrlDraft" class="link-input mono" :placeholder="tr('网址（如 https://...）')" @keydown.enter.prevent="submitQuickLink" />
-                <p v-if="linkError" class="link-error" role="alert">{{ linkError }}</p>
-                <button type="button" class="link-submit full" :disabled="savingLink" @click="submitQuickLink">{{ tr('添加外链') }}</button>
-              </div>
-            </div>
+            <button aria-haspopup="dialog" @click="openLinks('manage')"><UiIcon name="link" :size="15" />{{ tr('管理链接') }}</button>
             <button :aria-expanded="colorMenuOpen" :aria-controls="`colors-${a.id}`" @click="toggleColorMenu"><UiIcon name="palette" :size="15" />{{ tr('卡片背景色') }}</button>
             <div v-if="colorMenuOpen" :id="`colors-${a.id}`" class="color-menu">
               <div class="palette">
@@ -719,6 +416,14 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
         </details>
       </div>
     </fieldset>
+    <QuickLinksDialog
+      v-if="linkDialog"
+      :app="a"
+      :create="linkDialog === 'create'"
+      :repo-url="gitSummary?.repoUrl"
+      @open="openQuickLink"
+      @close="linkDialog = null"
+    />
     <PortResolutionDialog ref="portDialog" :app-id="a.id" :app-name="a.name" @busy="resolvingPorts = $event" @start="emit('start', a.id)" />
     <RestartDialog ref="restartDialog" :app-id="a.id" :app-name="a.name" @busy="resolvingPorts = $event" @managed-restart="emit('restart', a.id)" />
   </article>
@@ -841,28 +546,27 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 .name-row h3, .name-row .name-edit { flex: 1; min-width: 0; }
 .name-row .name-trigger { display: block; width: 100%; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; }
 .name-row .name-trigger:hover:not(:disabled) { background: transparent; text-decoration: none; }
-.name-and-links { min-width: 0; max-width: 100%; }
-.name-and-links:has(.active-links) {
+.active-links {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 6px;
+  gap: var(--tool-gap);
 }
-.name-and-links:has(.active-links) h3 { flex: 0 1 auto; }
-.active-links { display: flex; flex-wrap: wrap; align-items: center; }
-.active-link {
+.active-links::after {
+  content: '';
+  width: 1px;
+  height: 20px;
+  margin-inline: var(--divider-gap);
+  background: color-mix(in srgb, var(--card-fg, #fff) 20%, transparent);
+}
+.active-links .active-link {
   position: relative;
-  display: inline-grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
   border: 0;
   border-radius: 6px;
   padding: 0;
-  color: var(--card-link, var(--accent));
+  color: var(--card-fg, var(--text));
   background: transparent;
 }
-.active-link:is(:hover, :focus-visible) {
+.active-links .active-link:is(:hover, :focus-visible) {
   background: color-mix(in srgb, currentColor 10%, transparent);
   z-index: 3;
 }
@@ -871,8 +575,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   pointer-events: none;
   position: absolute;
   bottom: calc(100% + 4px);
-  left: 50%;
-  transform: translateX(-50%);
+  right: 0;
   width: max-content;
   max-width: 160px;
   overflow-wrap: anywhere;
@@ -1013,7 +716,7 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   .project-status .status-dot { animation: none; }
 }
 
-/* 空态中部容器：承载一句话便签与磨砂直达外链胶囊 */
+/* 空态中部容器：承载一句话便签与项目链接 */
 .idle-center {
   display: flex;
   flex-direction: column;
@@ -1094,10 +797,11 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 }
 .idle-note.centered .note-input { text-align: center; }
 
-/* 磨砂直达外链胶囊 */
+/* 项目链接 */
 .quick-links-bar {
   display: flex;
-  flex-wrap: wrap;
+  width: 100%;
+  min-width: 0;
   align-items: center;
   gap: 7px;
   min-height: 28px;
@@ -1105,7 +809,13 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
 .quick-links-bar.centered {
   justify-content: center;
 }
+/* Balance the space reserved for the add button when links fit comfortably. */
+.quick-links-bar.centered:not(.compact):has(.quick-link-add.compact)::before {
+  content: '';
+  flex: 0 1 27px;
+}
 .quick-link-pill {
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1122,8 +832,8 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   transition: transform 150ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out;
 }
 .quick-links-bar.centered .quick-link-pill {
-  padding: 4px 10px;
-  font-size: 11.5px;
+  padding: 5px 8px;
+  font-size: 12px;
 }
 .pill-label {
   max-width: 136px;
@@ -1131,10 +841,10 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pill-ext {
-  opacity: 0.55;
-}
+.quick-links-bar.compact { gap: 4px; }
+.quick-links-bar.compact .quick-link-pill { gap: 4px; padding-inline: 6px; }
 .quick-link-add {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1170,143 +880,12 @@ const cardStyle = computed(() => getCardVisualStyle(a.value.cardColor, a.value.s
     background: color-mix(in srgb, var(--card-fg, #fff) 14%, transparent);
     border-color: color-mix(in srgb, var(--card-fg, #fff) 28%, transparent);
   }
-  .quick-link-pill:hover .pill-ext { opacity: 0.9; }
   .quick-link-add:hover {
     color: var(--card-fg, var(--text));
     border-style: solid;
     border-color: color-mix(in srgb, var(--card-fg, #fff) 26%, transparent);
     background: color-mix(in srgb, var(--card-fg, #fff) 10%, transparent);
   }
-}
-
-/* 卡片内联添加外链微表单 */
-.inline-link-form {
-  width: 100%;
-  max-width: 310px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border-radius: 10px;
-  border: 1px solid var(--card-border, rgba(255, 255, 255, 0.14));
-  background: var(--card-panel, rgba(0, 0, 0, 0.32));
-  backdrop-filter: blur(8px);
-}
-.inline-link-fields {
-  display: grid;
-  grid-template-columns: 0.9fr 1.3fr;
-  gap: 6px;
-}
-.link-input {
-  min-width: 0;
-  width: 100%;
-  padding: 5px 7px;
-  font-size: 11.5px;
-  color: var(--card-fg, var(--text));
-  background: color-mix(in srgb, var(--card-bg, #0f1218) 82%, transparent);
-  border: 1px solid var(--card-border, var(--border));
-  border-radius: 6px;
-}
-.inline-link-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.link-error {
-  margin: 0 auto 0 0;
-  font-size: 11px;
-  color: var(--card-status-red, var(--red));
-}
-.link-submit {
-  padding: 4px 10px;
-  font-size: 11.5px;
-  border-radius: 6px;
-  border: 1px solid var(--card-action-bg, #2f68cb);
-  background: var(--card-action-bg, #2f68cb);
-  color: var(--card-action-fg, #fff);
-  font-weight: 500;
-}
-.link-submit.full {
-  width: 100%;
-  padding: 6px 10px;
-}
-.link-cancel {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--card-muted, var(--text-dim));
-}
-@media (hover: hover) {
-  .link-cancel:hover {
-    background: color-mix(in srgb, var(--card-fg, #fff) 10%, transparent);
-    color: var(--card-fg, var(--text));
-  }
-}
-
-/* 更多菜单中的外链管理区 */
-.links-menu {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px;
-  border-bottom: 1px solid var(--card-border, var(--border));
-}
-.links-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.links-list-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: 6px;
-  background: var(--card-panel, rgba(255, 255, 255, 0.05));
-  font-size: 11.5px;
-}
-.links-list-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.links-del-btn {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--card-muted, var(--text-dim));
-}
-@media (hover: hover) {
-  .links-del-btn:hover {
-    color: var(--card-status-red, var(--red));
-    background: color-mix(in srgb, var(--card-fg, #fff) 10%, transparent);
-  }
-}
-.links-empty-hint {
-  margin: 0;
-  font-size: 11px;
-  color: var(--card-muted, var(--text-dim));
-}
-.links-menu-form {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 
 .group-select { max-width: 132px; min-width: 0; padding: 3px 4px; font-size: 11px; color: var(--card-muted, var(--text-dim)); border-color: transparent; border-radius: 4px; background: transparent; }
@@ -1360,6 +939,7 @@ button.dim { color: var(--card-muted, var(--text-dim)); }
 
 /* 底栏：精炼单行（左侧主启动/停启，右侧工具组与发布） */
 .actions {
+  container-type: inline-size;
   margin: auto 0 0;
   padding: 10px 0 0;
   min-width: 0;
@@ -1379,7 +959,7 @@ button.dim { color: var(--card-muted, var(--text-dim)); }
 .run-actions, .utility-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
   flex-wrap: nowrap;
 }
 .card.is-stage-idle .run-actions {
@@ -1405,15 +985,15 @@ button.dim { color: var(--card-muted, var(--text-dim)); }
 @media (prefers-reduced-motion: no-preference) {
   .actions button:not(:disabled):active { transform: scale(0.96); }
 }
-.play-glyph { transform: translateX(1px); }
 
 .run-actions > button {
-  min-height: 32px;
+  min-height: 34px;
   padding: 6px 12px;
-  border-radius: 9px;
-  font-size: 12px;
+  border-radius: 8px;
+  font-size: 13px;
   font-weight: 500;
 }
+.run-actions > button:only-child { padding-inline: 14px; }
 .run-actions > button.primary {
   background: var(--card-action-bg, #2f68cb);
   border-color: var(--card-action-bg, #2f68cb);
@@ -1428,43 +1008,28 @@ button.dim { color: var(--card-muted, var(--text-dim)); }
 .run-actions > button:focus-visible { outline-color: var(--card-fg, var(--accent-hover)); }
 .run-actions > button:not(.primary) {
   color: var(--card-fg, var(--text));
-  background: var(--card-panel, rgba(255, 255, 255, 0.07));
-  border-color: var(--card-border, rgba(255, 255, 255, 0.12));
+  background: color-mix(in srgb, var(--card-fg, #fff) 5%, transparent);
+  border-color: color-mix(in srgb, var(--card-fg, #fff) 17%, transparent);
 }
-.run-actions > button.stop-btn { border-color: var(--card-muted, var(--text-dim)); }
 
 .utility-actions {
+  --tool-size: 34px;
+  --tool-gap: 3px;
+  --divider-gap: 4px;
   margin-left: auto;
-  gap: 2px;
+  gap: var(--tool-gap);
 }
-.utility-actions > button.icon {
-  width: 30px;
-  height: 30px;
-  padding: 5px;
+.utility-actions > button.icon, .active-link, .manage > summary {
+  width: var(--tool-size);
+  height: 34px;
+  padding: 0;
   border-radius: 8px;
-  color: var(--card-muted, var(--text-dim));
 }
-.utility-actions > button.icon.url-ready {
-  color: var(--card-link, #93c5fd);
-}
-.utility-actions > button.release-btn {
-  height: 30px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  font-size: 12px;
-  color: var(--card-muted, var(--text-dim));
+.utility-actions > button.icon, .manage > summary {
+  color: color-mix(in srgb, var(--card-fg, var(--text)) 85%, transparent);
   background: transparent;
   border-color: transparent;
 }
-.card.is-stage-idle .utility-actions > button.icon,
-.card.is-stage-idle .utility-actions > button.release-btn,
-.card.is-stage-idle .manage > summary {
-  background: color-mix(in srgb, var(--card-fg, #fff) 4%, transparent);
-  border-color: color-mix(in srgb, var(--card-fg, #fff) 8%, transparent);
-}
-.card.is-stage-idle .utility-actions { gap: 4px; }
-.card.is-stage-idle .utility-actions > button.release-btn span { display: none; }
-.card.is-stage-idle .utility-actions > button.release-btn { width: 30px; padding: 5px; }
 
 @media (hover: hover) {
   .run-actions > button.primary:hover:not(:disabled) {
@@ -1484,27 +1049,56 @@ button.dim { color: var(--card-muted, var(--text-dim)); }
     border-color: var(--card-muted, var(--accent));
     background: color-mix(in srgb, var(--card-fg, #fff) 10%, var(--card-panel, transparent));
   }
-  .card .role-btn:hover:not(:disabled),
-  .card .utility-actions > button:hover:not(:disabled) {
+  .card .role-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--card-fg, #fff) 10%, transparent);
     color: var(--card-fg, var(--text));
     border-color: color-mix(in srgb, var(--card-fg, #fff) 16%, transparent);
   }
-  .manage > summary:hover {
+  .card .utility-actions > button:hover:not(:disabled), .manage > summary:hover {
     background: color-mix(in srgb, var(--card-fg, #fff) 10%, transparent);
-    border-color: color-mix(in srgb, var(--card-fg, #fff) 16%, transparent);
+    border-color: transparent;
     color: var(--card-fg, var(--text));
   }
 }
 
+/* Keep controls on one row when the card also contains project links. */
+@container (max-width: 390px) {
+  .actions:is([data-links="3"], [data-links="4"]) .utility-actions {
+    --tool-size: clamp(24px, 9cqi, 34px);
+    --tool-gap: 2px;
+    --divider-gap: 2px;
+  }
+  .actions:is([data-links="3"], [data-links="4"]) .run-actions > button:not(:only-child) { padding-inline: 8px; }
+}
+@container (max-width: 340px) {
+  .actions:is([data-links="2"], [data-links="3"], [data-links="4"]) .utility-actions {
+    --tool-size: clamp(24px, 8cqi, 27px);
+    --tool-gap: 1px;
+  }
+  .actions:is([data-links="3"], [data-links="4"]) .run-actions > button:not(:only-child) { padding-inline: 5px; }
+}
+
 .manage { position: relative; }
 .manage summary { display: flex; align-items: center; justify-content: center; color: var(--card-muted, var(--text-dim)); font-size: 11px; cursor: pointer; list-style: none; border-radius: 8px; }
-.manage > summary { width: 30px; height: 30px; padding: 5px; border: 1px solid transparent; transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out; }
+.manage > summary { border: 1px solid transparent; transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out; }
 .manage[open] > summary { background: var(--card-panel, var(--bg-elev-2)); border-color: var(--card-muted, var(--text-dim)); color: var(--card-fg, var(--text)); }
 .manage > summary:focus-visible { outline-color: var(--card-fg, var(--accent-hover)); }
 .manage summary::-webkit-details-marker { display: none; }
 .manage summary[aria-disabled='true'] { opacity: .45; cursor: not-allowed; }
-.manage-menu { right: 0; bottom: calc(100% + 6px); width: 280px; max-width: calc(100vw - 32px); background: var(--card-bg, var(--bg-elev)); color: var(--card-fg, var(--text)); border-color: var(--card-border, var(--border)); }
+.card:has(.manage[open], .role-menu) { z-index: 1; }
+.manage-menu {
+  right: 0;
+  bottom: calc(100% + 6px);
+  width: 280px;
+  max-width: calc(100vw - 32px);
+  max-height: var(--menu-space, calc(100vh - 16px));
+  overflow-y: auto;
+  background: var(--card-bg, var(--bg-elev));
+  color: var(--card-fg, var(--text));
+  border-color: var(--card-border, var(--border));
+}
+.manage.opens-below .manage-menu { top: calc(100% + 6px); bottom: auto; }
+.manage-menu > * { flex-shrink: 0; }
 .menu-path { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 10px; padding: 8px; font-size: 12px; border-bottom: 1px solid var(--card-border, var(--border)); }
 .menu-path .path-value { display: block; min-width: 0; padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: var(--card-link, #a9c3ef); text-align: left; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (hover: hover) {

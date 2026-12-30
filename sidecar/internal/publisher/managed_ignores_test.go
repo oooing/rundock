@@ -9,6 +9,47 @@ import (
 	"testing"
 )
 
+func TestManagedIgnoresPreviewRequiresExplicitSelection(t *testing.T) {
+	svc, repo, closeDB := newReleaseFixture(t)
+	defer closeDB()
+	ctx := context.Background()
+	name := filepath.Join(repo, ".gitignore")
+	pf, err := svc.PreflightLocal(ctx, "app1")
+	if err != nil || pf.ManagedIgnores == nil || pf.ManagedIgnores.Managed {
+		t.Fatalf("missing read-only proposal: %v", err)
+	}
+	if _, err := os.Stat(name); !os.IsNotExist(err) {
+		t.Fatal("preflight wrote an ignore file")
+	}
+	const userRules = "personal.txt\r\n"
+	writeTestFile(t, name, userRules)
+	req := ManagedIgnoreUpdate{ID: "demos", Enabled: true, Revision: pf.ManagedIgnores.Revision}
+	if _, err := svc.UpdateManagedIgnores(ctx, "app1", req); err == nil {
+		t.Fatal("stale revision accepted")
+	}
+	pf, err = svc.PreflightLocal(ctx, "app1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(name)
+	if err != nil || string(raw) != userRules {
+		t.Fatal("existing rules changed during preview")
+	}
+	req.Revision = pf.ManagedIgnores.Revision
+	result, err := svc.UpdateManagedIgnores(ctx, "app1", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range result.Preflight.ManagedIgnores.Groups {
+		if group.Enabled != (group.ID == "demos") {
+			t.Errorf("unrequested rule %+v", group)
+		}
+	}
+	if raw, err := os.ReadFile(name); err != nil || !strings.HasSuffix(string(raw), userRules) {
+		t.Fatal("lost user rules")
+	}
+}
+
 func TestManagedIgnoresPreserveFilesIndexAndSourceChecks(t *testing.T) {
 	svc, repo, closeDB := newReleaseFixture(t)
 	defer closeDB()

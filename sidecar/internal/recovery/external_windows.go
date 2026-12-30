@@ -21,15 +21,8 @@ func verifyIdentity(h windows.Handle, p Process) error {
 	if p.PID <= 4 || p.Created == "" || p.Executable == "" {
 		return fmt.Errorf("无法验证占用程序身份，请手动关闭")
 	}
-	var created, exit, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(h, &created, &exit, &kernel, &user); err != nil {
-		return fmt.Errorf("无法验证占用程序身份，请手动关闭")
-	}
 	expected, _ := strconv.ParseUint(p.Created, 10, 64)
-	actual := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
-	var image [32768]uint16
-	length := uint32(len(image))
-	if windows.QueryFullProcessImageName(h, 0, &image[0], &length) != nil || actual != expected || exit.HighDateTime != 0 || exit.LowDateTime != 0 || !samePath(windows.UTF16ToString(image[:length]), p.Executable) {
+	if expected == 0 || liveCreation(h) != expected || !samePath(imagePath(h), p.Executable) {
 		return fmt.Errorf("占用程序已变化，请重新检查")
 	}
 	return nil

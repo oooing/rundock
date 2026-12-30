@@ -6,12 +6,36 @@ import (
 	"strings"
 )
 
+// Reading or editing a script is unrelated to serving the project. In
+// particular, an editor can have its own local listener for IPC.
+func nonServiceTool(p Process) bool {
+	switch strings.ToLower(filepath.Base(p.Executable)) {
+	case "code.exe", "code - insiders.exe", "cursor.exe", "notepad.exe", "notepad++.exe", "git.exe", "devenv.exe", "sublime_text.exe":
+		return true
+	}
+	return false
+}
+
+// A single desktop proxy publishes ports for several independent projects.
+// Even a verified parent process cannot establish ownership of every port.
+func sharedPortProxy(p Process) bool {
+	switch strings.ToLower(filepath.Base(p.Executable)) {
+	case "com.docker.backend.exe", "com.docker.proxy.exe", "vpnkit.exe", "wslrelay.exe":
+		return true
+	}
+	return false
+}
+
 // Miniflare launches workerd behind its stable public proxy. Its private
 // entry socket changes on reload; standalone workerd servers remain required.
-func AuxiliaryServiceProcesses(snapshot RuntimeSnapshot, members map[int]uint64) map[int]bool {
-	out := map[int]bool{}
+func ClassifyServiceProcesses(snapshot RuntimeSnapshot, members map[int]uint64) (auxiliary, shared map[int]bool) {
+	auxiliary, shared = map[int]bool{}, map[int]bool{}
 	for _, p := range snapshot.Processes {
 		if members[p.PID] == 0 || p.Created != strconv.FormatUint(members[p.PID], 10) {
+			continue
+		}
+		if sharedPortProxy(p) {
+			shared[p.PID] = true
 			continue
 		}
 		name := strings.ToLower(filepath.Base(p.Executable))
@@ -26,8 +50,8 @@ func AuxiliaryServiceProcesses(snapshot RuntimeSnapshot, members map[int]uint64)
 			ephemeralEntry = ephemeralEntry || (strings.HasPrefix(arg, "--socket-addr=entry=") && strings.HasSuffix(arg, ":0"))
 		}
 		if binary && control && loopback && ephemeralEntry {
-			out[p.PID] = true
+			auxiliary[p.PID] = true
 		}
 	}
-	return out
+	return auxiliary, shared
 }

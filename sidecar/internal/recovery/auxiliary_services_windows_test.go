@@ -5,6 +5,18 @@ import (
 	"testing"
 )
 
+func TestSharedProxyRequiresExactExecutableNameAndProcessIdentity(t *testing.T) {
+	s := RuntimeSnapshot{Processes: []Process{
+		{PID: 100, Created: "1", Executable: "C:/Docker/com.docker.backend.exe"},
+		{PID: 101, Created: "2", Executable: "C:/Docker/com.docker.backend.exe"},
+		{PID: 102, Created: "3", Executable: "C:/Docker/node.exe"},
+	}}
+	_, shared := ClassifyServiceProcesses(s, map[int]uint64{100: 1, 101: 1, 102: 3})
+	if len(shared) != 1 || !shared[100] {
+		t.Fatalf("unexpected shared proxy list: %v", shared)
+	}
+}
+
 func TestMiniflareWorkerClassification(t *testing.T) {
 	internal := `"C:\project with space\node_modules\@cloudflare\workerd-windows-64\bin\workerd.exe" serve --binary --experimental --socket-addr=entry=127.0.0.1:0 --external-addr=loopback=127.0.0.1:12307 --control-fd=3 -`
 	for _, tc := range []struct {
@@ -21,7 +33,8 @@ func TestMiniflareWorkerClassification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := RuntimeSnapshot{Processes: []Process{{PID: 100, Created: tc.created, Executable: tc.executable, CommandLine: tc.command}}}
-			if got := AuxiliaryServiceProcesses(s, map[int]uint64{100: 1000})[100]; got != tc.want {
+			auxiliary, _ := ClassifyServiceProcesses(s, map[int]uint64{100: 1000})
+			if got := auxiliary[100]; got != tc.want {
 				t.Fatalf("auxiliary=%v, want %v", got, tc.want)
 			}
 		})

@@ -32,9 +32,13 @@ const supported = { state: 'conflict', message: '端口被其他程序占用，�
   temporaryPort: { supported: true, originalPort: 3000, port: 43001, confirmationToken: 'temporary-token', expiresAt: new Date(Date.now()+60000).toISOString() } }
 
 test('temporary port is an explicit independent action, shows boundaries, and blocks double submission', async () => {
-  const calls=[],store={operationBusy:vue.reactive({}),load:async()=>{},checkRuntime:async()=>{}}
+  const calls = [], before = { id: 'B' }, started = { id: 'B', status: 'starting' }
+  const store = {
+    operationBusy: vue.reactive({}), findApp: () => before, checkRuntime: async () => {},
+    reconcileOperation: async (...args) => calls.push(['refresh', ...args]),
+  }
   let done
-  const api={portResolution:async()=>supported,startTemporaryPort:async(...args)=>{calls.push(['temporary',...args]);await new Promise(resolve=>{done=resolve})},resolvePorts:async(...args)=>calls.push(['close',...args])}
+  const api={portResolution:async()=>supported,startTemporaryPort:async(...args)=>{calls.push(['temporary',...args]);await new Promise(resolve=>{done=resolve}); return { app: started }},resolvePorts:async(...args)=>calls.push(['close',...args])}
   const root=node('root'),app=renderer().createApp(component(api,store),{appId:'B',appName:'B'}),vm=app.mount(root)
   try {
     await vm.open();await vue.nextTick()
@@ -52,6 +56,7 @@ test('temporary port is an explicit independent action, shows boundaries, and bl
     assert.match(text(root),/正在临时换端口启动；占用程序保持运行/)
     assert.doesNotMatch(text(root),/暂不支持临时换端口/)
     done();await request;await vue.nextTick()
+    assert.deepEqual(calls[1], ['refresh', 'B', before, started])
     assert.equal(store.operationBusy.B,undefined)
     assert.equal(root.children[0].open,false)
   } finally { app.unmount() }
@@ -60,7 +65,7 @@ test('temporary port is an explicit independent action, shows boundaries, and bl
 test('unsupported and expired plans explain why and never offer an executable temporary action', async () => {
   for(const mode of ['unsupported','expired','old-backend']) {
     const plan={...supported,temporaryPort:mode==='old-backend'?undefined:mode==='unsupported'?{supported:false,reason:'接口兼容性未声明'}:{...supported.temporaryPort,expiresAt:'2000-01-01T00:00:00Z'}}
-    const root=node('root'),store={operationBusy:{},load:async()=>{},checkRuntime:async()=>{}}
+    const root=node('root'),store={operationBusy:{}}
     const app=renderer().createApp(component({portResolution:async()=>plan},store),{appId:'B',appName:'B'}),vm=app.mount(root)
     try {
       await vm.open();await vue.nextTick()

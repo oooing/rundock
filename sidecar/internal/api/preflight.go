@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/launcher-sidecar/internal/launcher"
-	"github.com/launcher-sidecar/internal/store"
 )
 
 // preflightOutcome 是 runPreflight 对调用方（handleStart/handleRestart）的简明结论。
@@ -80,6 +79,3 @@ func readJSONOptional(r *http.Request, v any) error {
 	// 兼容老前端：未知字段（如 confirmedScriptHash 未传时其它字段）忽略
 	return dec.Decode(v)
 }
-
-// 占位引用，避免 store 包未使用（本文件目前未直接用 store）。
-var _ = (*store.App)(nil)

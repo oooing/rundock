@@ -15,6 +15,8 @@ const pure = { ...load('utils/releaseContent', {}), ...load('utils/releasePresen
 export function fixture({ local = false, single = false, api = {}, preferences = {}, preferenceStorage, realVersionSync = false, realNotes = false } = {}) {
   const requests = []
   const deps = {
+    ApiError: class ApiError extends Error {},
+    ...load('utils/releaseIssues', {}),
     ref: vue.ref, computed: vue.computed, watch: vue.watch, nextTick: vue.nextTick,
     ...pure, tr: (text, args = []) => text.replace(/\{(\d+)\}/g, (_, n) => args[n] ?? ''),
     onMounted() {}, onBeforeUnmount() {}, rememberReleaseSession() {},

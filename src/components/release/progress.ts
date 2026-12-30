@@ -6,10 +6,18 @@ import type { ReleaseContext } from './context';
 // All values belong to this dialog's view model; external data enters through api.
 export function installProgress(ctx: ReleaseContext) {
     let viewEpoch = 0;
-    ctx.showRun = function (run: ReleaseRun) {
-        viewEpoch += 1;
-        if (ctx.pollTimer)
-            clearTimeout(ctx.pollTimer);
+    let currentRequest: AbortController | undefined;
+    ctx.stopPoll = () => {
+        viewEpoch++;
+        if (ctx.pollTimer) clearTimeout(ctx.pollTimer);
+        ctx.pollTimer = null;
+        currentRequest?.abort();
+        currentRequest = undefined;
+    };
+
+    function resetView(run: ReleaseRun | null) {
+        ctx.stopPoll();
+        ctx.confirmAction.value = null;
         ctx.activeRun.value = run;
         ctx.logs.value = [];
         ctx.runTargets.value = [];
@@ -20,8 +28,12 @@ export function installProgress(ctx: ReleaseContext) {
         ctx.retryMetadataLoaded.value = false;
         ctx.retryConfirmationRequired.value = undefined;
         ctx.retryConfirmationTargets.value = [];
-        ctx.error.value = '';
         ctx.runConnectionError.value = '';
+    }
+    ctx.showRun = function (run: ReleaseRun) {
+        if (ctx.disposed) return;
+        resetView(run);
+        ctx.error.value = '';
         ctx.submissionUncertain.value = false;
         rememberReleaseSession({ appId: ctx.props.app.id, runId: run.id });
         ctx.schedulePoll(0);
@@ -41,15 +53,18 @@ export function installProgress(ctx: ReleaseContext) {
     };
     ctx.poll = async function () {
         const run = ctx.activeRun.value;
-        const epoch = viewEpoch;
-        if (!run || ctx.disposed)
-            return;
+        if (!run || ctx.disposed || ctx.retrying.value) return;
+        ctx.stopPoll();
+        const controller = currentRequest = new AbortController();
+        const current = () => !controller.signal.aborted && !ctx.disposed && ctx.activeRun.value?.id === run.id;
         try {
-            const lastId = ctx.logs.value.length ? ctx.logs.value[ctx.logs.value.length - 1].id : 0;
-            const view = await api.getReleaseRun(run.id, lastId);
-            if (ctx.disposed || epoch !== viewEpoch || ctx.activeRun.value?.id !== run.id)
-                return;
-            ctx.activeRun.value = view.run;
+            const lastId = ctx.logs.value[ctx.logs.value.length - 1]?.id || 0;
+            const view = await api.getReleaseRun(run.id, lastId, controller.signal);
+            if (!current()) return;
+            if (view.run.id !== run.id || view.run.appId !== ctx.props.app.id)
+                throw new Error(tr('构建任务与当前项目不匹配，请重新读取。'));
+            ctx.activeRun.value = { ...view.run, canRetry: view.canRetry };
+            if (view.retryBlocked) ctx.error.value = view.retryBlocked;
             ctx.runConnectionError.value = '';
             ctx.runTargets.value = view.targets || [];
             ctx.runArtifacts.value = view.artifacts || [];
@@ -59,52 +74,58 @@ export function installProgress(ctx: ReleaseContext) {
             ctx.retryConfirmationRequired.value = view.retryConfirmationRequired;
             ctx.retryConfirmationTargets.value = view.retryConfirmationTargets || [];
             ctx.retryMetadataLoaded.value = true;
-            ctx.logs.value = [...ctx.logs.value, ...(view.logs || [])];
-            if (view.run.status === 'queued' || view.run.status === 'running')
-                ctx.schedulePoll();
-            else {
-                const history = await api.listReleases(ctx.props.app.id).catch(() => null);
-                if (history && !ctx.disposed && epoch === viewEpoch) ctx.history.value = history;
-                if (ctx.disposed || epoch !== viewEpoch || ctx.activeRun.value?.id !== run.id)
-                    return;
-                if (view.run.status === 'succeeded' && (ctx.automationHandedOff.value && !ctx.cloudBuildSettled.value
-                    || ctx.runDeliveries.value.some(item => ['pending','unverified','deploying','deployment_requested'].includes(item.syncState))))
-                    ctx.schedulePoll(15000);
-            }
+            const page = view.logs || [];
+            ctx.logs.value.push(...page);
+            // A terminal run can still have unread pages, including the failure.
+            if (view.hasMoreLogs ?? page.length === 500) return ctx.schedulePoll(0);
+            if (view.run.status === 'queued' || view.run.status === 'running') return ctx.schedulePoll();
+
+            const history = await api.listReleases(ctx.props.app.id, 10, controller.signal).catch(() => null);
+            if (!current()) return;
+            if (history) ctx.history.value = history;
+            // ReleaseDeliveryStatus checks pending deployments and emits refresh.
+            const waitingForCloud = ctx.automationHandedOff.value && !ctx.cloudBuildSettled.value;
+            if (view.run.status === 'succeeded' && (waitingForCloud || ctx.runDeliveries.value.some(item => item.syncState === 'unverified')))
+                ctx.schedulePoll(15000);
         }
         catch (reason) {
-            if (ctx.disposed || epoch !== viewEpoch || ctx.activeRun.value?.id !== run.id)
-                return;
+            if (!current()) return;
             ctx.runConnectionError.value = ctx.messageOf(reason);
             ctx.schedulePoll(1500);
         }
     };
     ctx.retry = async function (externalActionsConfirmed = false) {
-        if (!ctx.activeRun.value || !ctx.retryable.value || ctx.retrying.value || !ctx.retryMetadataLoaded.value)
+        if (ctx.disposed || !ctx.activeRun.value || !ctx.retryable.value || ctx.retrying.value || !ctx.retryMetadataLoaded.value || ctx.runConnectionError.value)
             return;
         if (ctx.customRetryConfirmation.value && !externalActionsConfirmed) {
             ctx.confirmAction.value = 'retry';
             return;
         }
+        ctx.stopPoll();
+        const epoch = viewEpoch;
         const runId = ctx.activeRun.value.id;
+        const current = () => !ctx.disposed && epoch === viewEpoch && ctx.activeRun.value?.id === runId;
         ctx.retrying.value = true;
         ctx.error.value = '';
         try {
             // Clicking retry authorizes resuming this same upload. Older sidecars also
             // require the flag for Git uploads; custom commands retain explicit consent.
-            const run = await api.retryRelease(runId, !ctx.customRetryConfirmation.value || externalActionsConfirmed);
-            if (!ctx.disposed && ctx.activeRun.value?.id === runId) {
+            const legacyUpload = ctx.retryConfirmationRequired.value === undefined && !ctx.customRetryConfirmation.value && ctx.retryUpload.value;
+            const run = await api.retryRelease(runId, externalActionsConfirmed || legacyUpload);
+            if (current()) {
                 ctx.activeRun.value = run;
                 ctx.schedulePoll(0);
             }
         }
         catch (reason) {
-            if (!ctx.disposed && ctx.activeRun.value?.id === runId) {
+            if (current()) {
                 ctx.error.value = ctx.releaseErrorMessage(reason);
                 if (reason instanceof ApiError && reason.code === 'external_actions_confirmation_required') {
                     ctx.retryConfirmationRequired.value = true;
-                    ctx.schedulePoll(0);
                 }
+                // A lost response may still refer to a queued retry; read, never resubmit.
+                ctx.retryMetadataLoaded.value = false;
+                ctx.schedulePoll(0);
             }
         }
         finally {
@@ -121,23 +142,9 @@ export function installProgress(ctx: ReleaseContext) {
     };
     // Leaving a historical record only clears its viewer, never the release draft.
     ctx.leaveRunView = function () {
-        viewEpoch += 1;
-        if (ctx.pollTimer)
-            clearTimeout(ctx.pollTimer);
-        ctx.pollTimer = null;
         if (!ctx.activeRun.value || !['queued', 'running'].includes(ctx.activeRun.value.status))
             rememberReleaseSession({ appId: ctx.props.app.id });
-        ctx.confirmAction.value = null;
-        ctx.activeRun.value = null;
-        ctx.logs.value = [];
-        ctx.runTargets.value = [];
-        ctx.runArtifacts.value = [];
-        ctx.runAutomation.value = null;
-        ctx.runDeliveries.value = [];
-        ctx.cloudBuild.value = null;
-        ctx.retryMetadataLoaded.value = false;
-        ctx.retryConfirmationRequired.value = undefined;
-        ctx.retryConfirmationTargets.value = [];
+        resetView(null);
     };
     ctx.startNew = function () {
         ctx.preparation.value = null;

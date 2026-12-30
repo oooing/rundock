@@ -15,7 +15,7 @@ func prepareCheckProcess(cmd *exec.Cmd) {
 	// cmd.exe uses different quote rules from CommandLineToArgvW. Go's default
 	// escaping can turn node -e "process.exit(1)" into a harmless string literal.
 	// /s strips exactly this outer quote pair and preserves the confirmed script.
-	if len(cmd.Args) >= 5 {
+	if len(cmd.Args) == 5 && cmd.Args[1] == "/d" && cmd.Args[2] == "/s" && cmd.Args[3] == "/c" {
 		cmd.SysProcAttr.CmdLine = syscall.EscapeArg(cmd.Path) + ` /d /s /c "` + cmd.Args[len(cmd.Args)-1] + `"`
 	}
 }

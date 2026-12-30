@@ -55,10 +55,13 @@ func DirectWorkerEntry(p Process, root string) string {
 }
 
 func directWorkerScript(p Process) string {
+	return workerScript(p, commandArgs(p.CommandLine))
+}
+
+func workerScript(p Process, args []string) string {
 	if p.PID <= 4 || p.Created == "" || p.Executable == "" {
 		return ""
 	}
-	args := commandArgs(p.CommandLine)
 	if len(args) < 2 {
 		return ""
 	}
@@ -98,35 +101,37 @@ func IsConsoleHost(p Process) bool {
 // A folder mentioned by an editor is not a launch identity. Only a dedicated
 // script interpreter executing the exact registered entry may own a restart.
 func IsEntryProcess(p Process, entry string) bool {
-	if !hasEntry(p, entry) {
-		return false
-	}
-	if samePath(p.Executable, entry) {
-		return true
-	}
-	name := strings.ToLower(filepath.Base(p.Executable))
-	args := commandArgs(p.CommandLine)
-	for i, arg := range args {
-		if i+1 >= len(args) || !samePath(args[i+1], entry) {
-			continue
-		}
-		switch name {
+	return samePath(p.Executable, entry) || samePath(interpreterEntry(p, commandArgs(p.CommandLine)), entry)
+}
+
+func interpreterEntry(p Process, args []string) string {
+	for i := 1; i+1 < len(args); i++ {
+		arg := strings.ToLower(args[i])
+		switch strings.ToLower(filepath.Base(p.Executable)) {
 		case "cmd.exe":
-			if strings.EqualFold(arg, "/c") {
+			if arg == "/c" || arg == "/k" {
+				if arg != "/c" {
+					return ""
+				}
 				for _, extra := range args[i+2:] {
 					if strings.ContainsAny(extra, "&|<>\r\n") {
-						return false
+						return ""
 					}
 				}
-				return true
+				return args[i+1]
 			}
 		case "powershell.exe", "pwsh.exe":
-			if strings.EqualFold(arg, "-file") {
-				return true
+			switch arg {
+			case "-command", "-c", "-encodedcommand", "-enc", "-commandwithargs":
+				return ""
+			case "-file":
+				return args[i+1]
 			}
+		default:
+			return ""
 		}
 	}
-	return false
+	return ""
 }
 
 // Shared GUI applications opened by a startup script must never be included in

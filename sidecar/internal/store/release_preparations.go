@@ -51,7 +51,9 @@ func (s *Store) SaveReleasePreparation(p *ReleasePreparation) error {
 }
 
 func (s *Store) ListReleasePreparations(appID string) ([]ReleasePreparation, error) {
-	rows, err := s.db.Query(`SELECT snapshot_json,updated_at FROM release_preparations WHERE app_id=? ORDER BY rowid DESC LIMIT 20`, appID)
+	rows, err := s.db.Query(`SELECT p.snapshot_json,p.updated_at,
+    (SELECT r.id FROM release_runs r WHERE r.app_id=p.app_id AND json_extract(r.execution_plan_json,'$.candidateId')=NULLIF(json_extract(p.snapshot_json,'$.candidateId'),'') ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1)
+    FROM release_preparations p WHERE p.app_id=? ORDER BY p.rowid DESC LIMIT 20`, appID)
 	if err != nil {
 		return nil, err
 	}
@@ -59,12 +61,16 @@ func (s *Store) ListReleasePreparations(appID string) ([]ReleasePreparation, err
 	out := []ReleasePreparation{}
 	for rows.Next() {
 		var raw, updated string
-		if err = rows.Scan(&raw, &updated); err != nil {
+		var runID sql.NullString
+		if err = rows.Scan(&raw, &updated, &runID); err != nil {
 			return nil, err
 		}
 		var p ReleasePreparation
 		if err = json.Unmarshal([]byte(raw), &p); err != nil {
 			return nil, err
+		}
+		if runID.Valid {
+			p.RunID, p.Status = runID.String, "submitted"
 		}
 		p.UpdatedAt = updated
 		out = append(out, p)

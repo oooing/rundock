@@ -7,15 +7,14 @@ import (
 
 	"github.com/launcher-sidecar/internal/probe"
 	"github.com/launcher-sidecar/internal/recovery"
-	"github.com/launcher-sidecar/internal/store"
 )
 
 // Confirm IPv6 wildcard overlap by a real IPv4 bind failure plus a second
 // listener snapshot. IPv6-only owners are never offered for IPv4 termination.
-func freshBindingEvidence(a *store.App, snapshot recovery.RuntimeSnapshot) ([]int, []recovery.Conflict, error) {
+func freshBindingEvidence(bindings []recovery.PortBinding, snapshot recovery.RuntimeSnapshot) ([]int, []recovery.Conflict, error) {
 	reserved := map[int]bool{}
 	conflicts := []recovery.Conflict{}
-	for _, binding := range recovery.RequiredBindings(a) {
+	for _, binding := range bindings {
 		if recovery.BindingExcluded(binding, snapshot.ReservedRanges) {
 			continue
 		}

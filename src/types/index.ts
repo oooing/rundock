@@ -398,6 +398,7 @@ export type ReleaseStage =
   | 'pushing_branch' | 'pushing_tag' | 'completed'
 
 export interface ReleaseRun {
+  canRetry?: boolean
   id: string
   appId: string
   repoRoot: string
@@ -438,7 +439,10 @@ export interface ReleaseLog {
 }
 
 export interface ReleaseRunView {
-	 deliveries?: ReleaseDelivery[]
+  canRetry?: boolean
+  retryBlocked?: string
+  hasMoreLogs?: boolean
+  deliveries?: ReleaseDelivery[]
   cloudBuild?: CloudBuildStatus
   /** 根据冻结计划及已完成步骤判断是否会重复执行自定义外部命令。 */
   retryConfirmationRequired?: boolean
@@ -451,6 +455,7 @@ export interface ReleaseRunView {
 }
 
 export interface CreateReleaseBody {
+  smartSync?: boolean
   skipChecks?: boolean
   intent?: 'formal' | 'save-progress'
   candidateId?: string
@@ -475,6 +480,8 @@ export type ReleaseFileCategory = 'recommend' | 'local' | 'review' | 'sensitive'
 export interface ReleaseFileRule { id: string; pattern: string; kind: ReleaseFileCategory; reason?: string }
 export interface ReleaseCheckProfile { id: string; name: string; command: string; workingDir?: string; timeoutSeconds?: number; required: boolean; os?: string[]; targetKinds?: string[] }
 export interface ReleaseFileClassification {
+  versionGroups?: string[]
+  outsideSelection?: boolean
   path: string; oldPath?: string; status: string; tracked: boolean; category: ReleaseFileCategory
   selectedDefault: boolean; reasons: string[]; sources: string[]; ruleIds?: string[]; group: string
   contentFingerprint: string; baselineKept: boolean
@@ -492,8 +499,40 @@ export interface ReleaseFilePreview {
 export interface ReleaseFindingContext { path:string; line:number; lines:Array<{number:number;text:string}>; hasMore:boolean }
 export interface ReleaseManualDecision { path: string; decision: 'include' | 'exclude'; contentFingerprint: string; reason?: string }
 export interface ReleaseSensitiveException { path: string; findingFingerprint: string; contentFingerprint: string; reason: string }
-export type ReleaseCandidateRequest = Pick<CreateReleaseBody, 'skipChecks'|'intent'|'targetVersion'|'versions'|'createTag'|'pushRemote'|'versionMode'|'buildMode'|'selectedTargets'|'selectedPaths'|'statusFingerprint'|'manualDecisions'|'sensitiveExceptions'>
+export type ReleaseCandidateRequest = Pick<CreateReleaseBody, 'smartSync'|'skipChecks'|'intent'|'targetVersion'|'versions'|'createTag'|'pushRemote'|'versionMode'|'buildMode'|'selectedTargets'|'selectedPaths'|'statusFingerprint'|'manualDecisions'|'sensitiveExceptions'>
+export interface ReleaseMergeReview {
+  fingerprint: string
+  files: string[]
+  commands: string[]
+  samples: string[] | null
+  python: string[] | null
+  aiBlocks: number
+  ruleBlocks: number
+  downloadBytes: number
+}
+export interface ReleaseSyncPreview {
+  resolution?: {
+    ruleBlocks?: number
+    aiBlocks?: number
+    conflicts: string[]
+    pages: Array<{path: string; duplicateIds: number; uniqueIds: number}>
+  }
+  localHead: string
+  remoteHead: string
+  ahead: number
+  behind: number
+  versions: Array<{
+    versionGroupId: string
+    prefix: string
+    latestTag: string
+    remoteTag: string
+    remoteVersion: string
+    committedVersion?: string
+    suggestedVersion: string
+  }>
+}
 export interface ReleaseCandidate {
+  sync?: ReleaseSyncPreview
   checksSkipped?: boolean
   id: string; fingerprint: string; status: string; intent: string; accepted: boolean; canFormal: boolean; canSaveProgress: boolean
   classifications: ReleaseFileClassification[]; selectedPaths: string[]; warnings: string[]; mutationDetected: boolean; treeHash: string

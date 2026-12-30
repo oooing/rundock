@@ -1,6 +1,7 @@
 import type { AppView, ReleaseCandidate, ReleaseCandidateRequest, ReleaseCheckProfile, ReleaseConfig, ReleaseFileChange, ReleaseFileClassification, ReleaseFileRule, ReleaseLog, ReleaseManualDecision, ReleasePreflight, ReleaseRun, ReleaseTarget, ReleaseVersionGroup, ReleaseVersionMode, SelectedReleaseTarget, VersionStrategy } from '@/types';
 import type { ReleaseArtifact, ReleaseAutomationStatus, ReleaseTargetRun } from '@/types/releaseExecution';
 import type { ComputedRef, Ref } from 'vue';
+import type { ReleaseMergeReview } from '@/types';
 import type { ReleasePreferences } from '@/utils/releasePreferences';
 export type ExecutionPhase = 'build' | 'package' | 'publish' | 'deploy';
 export type ReleaseBuildPlan = 'cloud' | 'local-publish' | 'local-current' | 'local-upgrade';
@@ -21,6 +22,8 @@ export type PlannedVersion = {
     versionGroupId: string;
     versionGroupName: string;
     currentVersion: string;
+    fileVersions?: string[];
+    latestTagVersion?: string;
     suggestedVersion: string;
     targetVersion: string;
     tagName: string;
@@ -50,6 +53,7 @@ export interface ReleaseContext {
     unstageNotice: Ref<string, string>;
     error: Ref<string, string>;
     errorCode: Ref<string, string>;
+    mergeReview: Ref<ReleaseMergeReview | null>;
     versionPlanNotice: Ref<string, string>;
     preflight: Ref<ReleasePreflight | null>;
     history: Ref<ReleaseRun[]>;
@@ -74,6 +78,9 @@ export interface ReleaseContext {
     candidateEpoch: number;
     candidateAbort: AbortController | null;
     safetyFiles: ComputedRef<ReleaseFileClassification[]>;
+    smartSync: ComputedRef<boolean>;
+    scopedSelection: ComputedRef<Record<string, boolean>>;
+    outsidePaths: ComputedRef<Set<string>>;
     candidateRequest: ComputedRef<ReleaseCandidateRequest>;
     currentCandidateSignature: ComputedRef<string>;
     submissionPlanSignature: ComputedRef<string>;
@@ -89,7 +96,7 @@ export interface ReleaseContext {
     continueResolvedReview: () => void;
     changeReleaseIntent: (intent: "formal" | "save-progress") => void;
     refreshSafety: () => Promise<void>;
-    inspectCandidate: (reuseReview?: boolean) => Promise<boolean>;
+    inspectCandidate: (reuseReview?: boolean, approval?: string) => Promise<boolean>;
     cancelCandidate: () => Promise<void>;
     saveSafetyConfig: (rules: ReleaseFileRule[], checks: ReleaseCheckProfile[]) => Promise<void>;
     versionInputs: Ref<Record<string, string>>;
@@ -204,6 +211,7 @@ export interface ReleaseContext {
     localChecksPassed: ComputedRef<boolean>;
     remoteMissing: ComputedRef<boolean>;
     canSubmit: ComputedRef<boolean>;
+    previewBlockedReason: ComputedRef<string>;
     submitBlockedReason: ComputedRef<string>;
     canPublish: ComputedRef<boolean>;
     canRetryRun: (run: ReleaseRun | null | undefined) => boolean;
@@ -365,6 +373,7 @@ export interface ReleaseContext {
     showRun: (run: ReleaseRun) => void;
     leaveRunView: () => void;
     historyStatus: (run: ReleaseRun) => string;
+    stopPoll: () => void;
     schedulePoll: (delay?: number) => void;
     poll: () => Promise<void>;
     retry: (externalActionsConfirmed?: boolean) => Promise<void>;

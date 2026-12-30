@@ -81,7 +81,7 @@ test('pending ignore locks the real submission eligibility until resolved', () =
   for (const name of ['submissionUncertain','ignoringFile','localBuildOnly','safetySettingsDirty','unstaging','configFileDirty','configEditorOpen','configSaving','configScanning','remoteMissing','savingProfile','preflightStale','activeRun','publishing','createTag']) deps[name] = vue.ref(false)
   Object.assign(deps, { pendingIgnoreCount: vue.ref(0), syncPolicy: vue.ref('always'), preferenceStatus: vue.ref('saved'), localChecksPassed: vue.ref(true), commitMessage: vue.ref('change'), newContentState: vue.ref('new'), targetSelectionValid: vue.ref(true) })
   Object.assign(deps, { syncDeliveryMissing: vue.ref(false), targetSelectionMissing: vue.ref(false), automationBranchMismatch: vue.ref(false) })
-  const { submitBlockedReason } = loadMembers(['submitBlockedReason'], deps)
+  const { submitBlockedReason } = loadMembers(['previewBlockedReason', 'submitBlockedReason'], deps)
   const { canSubmit } = loadMembers(['canSubmit'], { ...deps, submitBlockedReason })
   assert.equal(canSubmit.value, true)
   deps.pendingIgnoreCount.value = 2; assert.equal(canSubmit.value, false)

@@ -1,7 +1,7 @@
 import { api, ApiError } from '@/api/http';
 import { tr } from '@/i18n';
 import { nextTick } from 'vue';
-import type { ReleaseTarget, ReleaseVersionMode } from '@/types';
+import type { ReleaseTarget } from '@/types';
 import { readReleasePreferences, writeReleasePreferences, releasePreferenceKey } from '@/utils/releasePreferences';
 import type { ReleasePreferences } from '@/utils/releasePreferences';
 import type { ExecutionPhase, ReleaseContext } from './context';
@@ -151,7 +151,7 @@ export function installPreferences(ctx: ReleaseContext) {
         try {
             // Handle rejection immediately while history/config load independently;
             // report the original preflight failure through the dialog below.
-            const localPreflight = Promise.allSettled([api.releasePreflight(appId, false, true)] as const);
+            const localPreflight = Promise.allSettled([api.releasePreflight(appId, false)] as const);
             const [historyResult, configResult, preparationsResult] = await Promise.allSettled([
                 api.listReleases(appId), api.getReleaseConfig(appId), api.listReleasePreparations(appId),
             ] as const);
@@ -164,8 +164,8 @@ export function installPreferences(ctx: ReleaseContext) {
                 ctx.submissionUncertain.value = true;
                 throw new Error(tr('无法确认上次提交结果，请恢复连接后重试。'));
             }
-            ctx.history.value = historyResult.status === 'fulfilled' ? historyResult.value : [];
-            ctx.preparationHistory.value = preparationsResult.status === 'fulfilled' ? preparationsResult.value : [];
+            ctx.history.value = historyResult.value;
+            ctx.preparationHistory.value = preparationsResult.value;
             ctx.submissionUncertain.value = false;
             const pendingSubmission = ctx.preparationHistory.value.find(item => item.status === 'submitting' && !item.runId);
             if (pendingSubmission) {
@@ -191,7 +191,11 @@ export function installPreferences(ctx: ReleaseContext) {
                 ctx.showRun(resumable);
             else {
                 const submitted = ctx.preparationHistory.value.find(item => item.id === ctx.preparation.value?.id && item.runId);
-                if (submitted) ctx.showRun((await api.getReleaseRun(submitted.runId)).run);
+                if (submitted) {
+                    const view = await api.getReleaseRun(submitted.runId);
+                    if (!isCurrent()) return;
+                    ctx.showRun(view.run);
+                }
             }
             const [preflightResult] = await localPreflight;
             if (!isCurrent())

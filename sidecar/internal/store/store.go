@@ -5,6 +5,7 @@ package store
 import (
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -19,15 +20,17 @@ var migrationFS embed.FS
 
 // Store 包装 *sql.DB，提供类型化的数据访问。
 type Store struct {
-	db      *sql.DB
-	dataDir string
+	configQueries
+	db        *sql.DB
+	dashboard *sql.DB
+	dataDir   string
 }
 
-// Open 打开指定路径的 SQLite 数据库并执行 migrations。
-// Open 会自动创建父目录。busyTimeout 防止并发写时立即失败。
 // DataDir is shared with the desktop's durable update transaction.
 func (s *Store) DataDir() string { return s.dataDir }
 
+// Open 打开指定路径的 SQLite 数据库并执行 migrations。
+// Open 会自动创建父目录。busyTimeout 防止并发写时立即失败。
 func Open(dbPath string) (*Store, error) {
 	// 确保父目录存在
 	if dir := filepath.Dir(dbPath); dir != "" {
@@ -40,7 +43,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	// SQLite 单写多读，连接池调小避免锁竞争报错
+	// 所有变更都使用同一条写连接，避免多个写入方争用锁。
 	db.SetMaxOpenConns(1)
 
 	if err := db.Ping(); err != nil {
@@ -49,7 +52,7 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	absPath, _ := filepath.Abs(dbPath)
-	s := &Store{db: db, dataDir: filepath.Dir(absPath)}
+	s := &Store{configQueries: configQueries{db}, db: db, dataDir: filepath.Dir(absPath)}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -62,107 +65,109 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ensure indexes: %w", err)
 	}
+	s.dashboard = openDashboardReader(dbPath, db)
 	return s, nil
+}
+
+// A busy log writer should not block the project list. Only use a second
+// connection for file-backed WAL databases. Keep single-connection behavior
+// when read-only WAL access is unavailable or the DB is in memory.
+func openDashboardReader(path string, fallback *sql.DB) *sql.DB {
+	reader, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)", path))
+	if err != nil {
+		return fallback
+	}
+	reader.SetMaxOpenConns(1)
+	var mode string
+	if err := reader.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		reader.Close()
+		return fallback
+	}
+	return reader
 }
 
 // DB 暴露底层 *sql.DB 供需要自定义查询的模块使用。
 func (s *Store) DB() *sql.DB { return s.db }
 
 // Close 关闭数据库。
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.dashboard == s.db {
+		return s.db.Close()
+	}
+	return errors.Join(s.dashboard.Close(), s.db.Close())
+}
 
-// ensureSchema 处理 ALTER TABLE ADD COLUMN 的非幂等列(role/role_source、apps.card_color)。
-// SQLite 的 ADD COLUMN 列已存在时报 "duplicate column name",不像 CREATE IF NOT EXISTS 那样可重复执行,
-// 故用 PRAGMA table_info 先检测列是否已存在,缺哪列补哪列。每次 Open 调用一次,安全。
+func requireOneRow(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+// All statements in write must use tx. The store shares a single writer.
+func (s *Store) withTx(write func(*sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := write(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ALTER TABLE ADD COLUMN is not idempotent. Only add missing columns using
+// static table and column names. Keep the order of the historical migrations.
 func (s *Store) ensureSchema() error {
-	cols, err := s.tableColumns("app_services")
-	if err != nil {
-		return err
+	upgrades := []struct {
+		table   string
+		columns map[string]string
+	}{
+		{"app_services", map[string]string{
+			"role":             "TEXT NOT NULL DEFAULT 'unknown'",
+			"role_source":      "TEXT NOT NULL DEFAULT 'auto'",
+			"status_scope":     "TEXT NOT NULL DEFAULT 'required'",
+			"health_reason":    "TEXT NOT NULL DEFAULT ''",
+			"health_probe_url": "TEXT NOT NULL DEFAULT ''",
+		}},
+		{"apps", map[string]string{
+			"card_color":        "TEXT NOT NULL DEFAULT ''",
+			"access_links_json": "TEXT NOT NULL DEFAULT '[]'",
+		}},
+		{"release_profiles", map[string]string{
+			"create_tag":   "INTEGER NOT NULL DEFAULT 1",
+			"version_mode": "TEXT NOT NULL DEFAULT 'auto'",
+			"build_mode":   "TEXT NOT NULL DEFAULT 'github'",
+			"sync_policy":  "TEXT NOT NULL DEFAULT 'auto'",
+		}},
+		{"release_runs", map[string]string{
+			"create_tag":            "INTEGER NOT NULL DEFAULT 1",
+			"selected_targets_json": "TEXT NOT NULL DEFAULT '[]'",
+			"execution_plan_json":   "TEXT NOT NULL DEFAULT '[]'",
+		}},
+		{"release_target_runs", map[string]string{
+			"check_done":   "INTEGER NOT NULL DEFAULT 0",
+			"build_done":   "INTEGER NOT NULL DEFAULT 0",
+			"package_done": "INTEGER NOT NULL DEFAULT 0",
+			"publish_done": "INTEGER NOT NULL DEFAULT 0",
+			"deploy_done":  "INTEGER NOT NULL DEFAULT 0",
+		}},
 	}
-	wanted := map[string]string{
-		"role":             "TEXT NOT NULL DEFAULT 'unknown'",
-		"role_source":      "TEXT NOT NULL DEFAULT 'auto'",
-		"status_scope":     "TEXT NOT NULL DEFAULT 'required'",
-		"health_reason":    "TEXT NOT NULL DEFAULT ''",
-		"health_probe_url": "TEXT NOT NULL DEFAULT ''",
-	}
-	for col, def := range wanted {
-		if !cols[strings.ToUpper(col)] {
-			if _, err := s.db.Exec("ALTER TABLE app_services ADD COLUMN " + col + " " + def); err != nil {
-				return err
-			}
-		}
-	}
-
-	// apps.card_color：旧库升级补列
-	appCols, err := s.tableColumns("apps")
-	if err != nil {
-		return err
-	}
-	if !appCols["CARD_COLOR"] {
-		if _, err := s.db.Exec("ALTER TABLE apps ADD COLUMN card_color TEXT NOT NULL DEFAULT ''"); err != nil {
+	for _, upgrade := range upgrades {
+		cols, err := s.tableColumns(upgrade.table)
+		if err != nil {
 			return err
 		}
-	}
-
-	if !appCols["ACCESS_LINKS_JSON"] {
-		if _, err := s.db.Exec("ALTER TABLE apps ADD COLUMN access_links_json TEXT NOT NULL DEFAULT '[]'"); err != nil {
-			return err
-		}
-	}
-
-	// v2 发布编排：旧的 003_releases 表需要补充 Tag 偏好和目标快照。
-	profileCols, err := s.tableColumns("release_profiles")
-	if err != nil {
-		return err
-	}
-	profileWanted := map[string]string{
-		"create_tag":   "INTEGER NOT NULL DEFAULT 1",
-		"version_mode": "TEXT NOT NULL DEFAULT 'auto'",
-		"build_mode":   "TEXT NOT NULL DEFAULT 'github'",
-		"sync_policy":  "TEXT NOT NULL DEFAULT 'auto'",
-	}
-	for col, def := range profileWanted {
-		if !profileCols[strings.ToUpper(col)] {
-			if _, err := s.db.Exec("ALTER TABLE release_profiles ADD COLUMN " + col + " " + def); err != nil {
-				return err
+		for name, definition := range upgrade.columns {
+			if cols[strings.ToUpper(name)] {
+				continue
 			}
-		}
-	}
-
-	runCols, err := s.tableColumns("release_runs")
-	if err != nil {
-		return err
-	}
-	runWanted := map[string]string{
-		"create_tag":            "INTEGER NOT NULL DEFAULT 1",
-		"selected_targets_json": "TEXT NOT NULL DEFAULT '[]'",
-		"execution_plan_json":   "TEXT NOT NULL DEFAULT '[]'",
-	}
-	for col, def := range runWanted {
-		if !runCols[strings.ToUpper(col)] {
-			if _, err := s.db.Exec("ALTER TABLE release_runs ADD COLUMN " + col + " " + def); err != nil {
-				return err
-			}
-		}
-	}
-
-	// 004_release_targets.sql 在开发期增加过断点续跑字段；已经创建过旧表的
-	// v2 数据库也必须补齐这些列，CREATE TABLE IF NOT EXISTS 不会修改现有表。
-	targetRunCols, err := s.tableColumns("release_target_runs")
-	if err != nil {
-		return err
-	}
-	targetRunWanted := map[string]string{
-		"check_done":   "INTEGER NOT NULL DEFAULT 0",
-		"build_done":   "INTEGER NOT NULL DEFAULT 0",
-		"package_done": "INTEGER NOT NULL DEFAULT 0",
-		"publish_done": "INTEGER NOT NULL DEFAULT 0",
-		"deploy_done":  "INTEGER NOT NULL DEFAULT 0",
-	}
-	for col, def := range targetRunWanted {
-		if !targetRunCols[strings.ToUpper(col)] {
-			if _, err := s.db.Exec("ALTER TABLE release_target_runs ADD COLUMN " + col + " " + def); err != nil {
+			if _, err = s.db.Exec("ALTER TABLE " + upgrade.table + " ADD COLUMN " + name + " " + definition); err != nil {
 				return err
 			}
 		}
@@ -199,7 +204,10 @@ func (s *Store) ensureDerivedIndexes() error {
 	// A lost response must not execute the same local build twice after restart.
 	_, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_local_build_request
 	 ON release_runs(app_id,json_extract(execution_plan_json,'$.localBuildRequestId'))
-	 WHERE json_extract(execution_plan_json,'$.intent')='build-only'`)
+	 WHERE json_extract(execution_plan_json,'$.intent')='build-only';
+    CREATE INDEX IF NOT EXISTS idx_release_runs_candidate
+      ON release_runs(app_id,json_extract(execution_plan_json,'$.candidateId'),created_at)
+    `)
 	return err
 }
 

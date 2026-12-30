@@ -1,4 +1,9 @@
-import type { ReleasePreflight } from '@/types'
+export interface CardGitSnapshot {
+  latestTag: string
+  currentVersions?: Record<string, string>
+  dirtyCount: number
+  remoteUrl: string
+}
 
 export interface CardGitSummary {
   version: string
@@ -48,14 +53,13 @@ function formatVersion(raw?: string | null): string {
   return tail
 }
 
-export function summarizePreflight(pf: ReleasePreflight): CardGitSummary {
+export function summarizeGit(pf: CardGitSnapshot): CardGitSummary {
   const firstCurrent = Object.values(pf.currentVersions || {}).find(v => typeof v === 'string' && v.trim())
   const version = formatVersion(pf.latestTag) || formatVersion(firstCurrent)
-  const dirtyCount = Array.isArray(pf.changes) ? pf.changes.length : 0
   const repo = parseGitRemoteWebUrl(pf.remoteUrl)
   return {
     version,
-    dirtyCount,
+    dirtyCount: pf.dirtyCount,
     repoUrl: repo.url,
     repoLabel: repo.label,
   }

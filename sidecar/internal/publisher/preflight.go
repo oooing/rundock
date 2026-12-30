@@ -2,13 +2,15 @@ package publisher
 
 import (
 	"context"
-	"github.com/launcher-sidecar/internal/releaseconfig"
-	"github.com/launcher-sidecar/internal/store"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/launcher-sidecar/internal/releaseconfig"
+	"github.com/launcher-sidecar/internal/store"
 )
 
 func (s *Service) Preflight(ctx context.Context, appID string) (*Preflight, error) {
@@ -47,7 +49,7 @@ func (s *Service) preflight(ctx context.Context, appID string, checkRemote, chec
 	}
 	// Reading a snapshot never installs or rewrites ignore rules.
 	if edit, readErr := readIgnoreEdit(root, ".gitignore"); readErr == nil {
-		if policy, _, _, parseErr := parseManagedIgnores(edit.original); parseErr == nil && policy.Managed {
+		if policy, _, _, parseErr := parseManagedIgnores(edit.original); parseErr == nil {
 			pf.ManagedIgnores = policy
 		}
 	}
@@ -103,54 +105,27 @@ func (s *Service) preflight(ctx context.Context, appID string, checkRemote, chec
 		if checkRemote && len(pf.BlockingIssues) == 0 {
 			s.checkRemote(ctx, pf, false)
 		}
-		pf.Classifications = classifyChangesWithHashes(root, pf.Changes, nil, nil, contentHashes)
+		pf.Classifications = classifyChangesWithHashes(root, pf.Changes, nil, contentHashes)
 		pf.CanRelease = len(pf.BlockingIssues) == 0
 		return pf, nil
 	}
 
 	strategy, files, versions := detectVersionStrategy(root, profile.VersionStrategy)
 	pf.VersionStrategy, pf.VersionFiles = strategy, files
-	pf.CurrentVersions = map[string]string{}
+	pf.CurrentVersions = maps.Clone(versions)
 	versionFilePaths := append([]string{}, files...)
-	for path, version := range versions {
-		pf.CurrentVersions[path] = version
-	}
 	var sourceOnlyVersionGroup *planVersionGroup
 	repositoryScopedSourceOnly := false
 	configuredVersionGroups := []releaseconfig.VersionGroup{}
-	cfg, configErr := s.releaseConfig.Get(ctx, appID)
+	cfg, configErr := s.releaseConfig.ReadRoot(ctx, root, true)
 	if configErr != nil {
 		pf.BlockingIssues = append(pf.BlockingIssues, Issue{Code: "release_config_invalid", Message: "已保存的发布配置无效：" + configErr.Error()})
 	} else {
-		configuredVersionGroups = append(configuredVersionGroups, cfg.VersionGroups...)
-		configuredFiles := []releaseconfig.VersionFile{}
-		inactive := disabledOnlyVersionGroups(cfg)
-		for _, group := range cfg.VersionGroups {
-			if inactive[group.ID] {
-				continue
-			}
-			configuredFiles = append(configuredFiles, group.VersionFiles...)
-			for _, file := range group.VersionFiles {
-				versionFilePaths = append(versionFilePaths, file.Path)
-			}
-			if len(group.VersionFiles) == 0 && group.CurrentVersion != "" {
-				pf.CurrentVersions["versionGroup:"+group.ID] = group.CurrentVersion
-			}
-		}
-		for _, file := range (&executionPlan{VersionGroups: []planVersionGroup{{VersionFiles: configuredFiles}}}).versionFiles() {
-			value, readErr := readConfiguredVersion(root, file)
-			if readErr != nil {
-				pf.BlockingIssues = append(pf.BlockingIssues, Issue{Code: "version_file_invalid", Message: "无法读取版本文件：" + file.Path + "（" + readErr.Error() + "）"})
-				continue
-			}
-			pf.CurrentVersions[file.Path] = value
-		}
+		pf.config = cfg
+		configuredVersionGroups = cfg.VersionGroups
+		versionFilePaths = append(versionFilePaths, pf.readConfiguredVersions(cfg)...)
 		if len(cfg.VersionGroups) == 1 {
-			group := cfg.VersionGroups[0]
-			frozen := planVersionGroup{
-				ID: group.ID, Name: group.Name, TagPrefix: group.TagPrefix, CurrentVersion: group.CurrentVersion,
-				VersionFiles: append([]releaseconfig.VersionFile{}, group.VersionFiles...),
-			}
+			frozen := planVersionGroup(cfg.VersionGroups[0])
 			sourceOnlyVersionGroup = &frozen
 			// Allocate a fresh slice: pf.VersionFiles initially aliases the
 			// auto-detected `files` slice, which is validated below.
@@ -217,10 +192,7 @@ func (s *Service) preflight(ctx context.Context, appID string, checkRemote, chec
 			if latestTag != "" {
 				pf.LatestGroupTags[group.ID] = latestTag
 			}
-			frozen := planVersionGroup{
-				ID: group.ID, Name: group.Name, TagPrefix: group.TagPrefix, CurrentVersion: group.CurrentVersion,
-				VersionFiles: append([]releaseconfig.VersionFile{}, group.VersionFiles...),
-			}
+			frozen := planVersionGroup(group)
 			values, versionErr := frozen.versionCandidates(root)
 			if versionErr == nil {
 				if latestVersion != "" {
@@ -242,16 +214,43 @@ func (s *Service) preflight(ctx context.Context, appID string, checkRemote, chec
 	if checkTags {
 		s.compareReleaseContent(ctx, pf, pf.remoteTags)
 	}
-	rules := []releaseconfig.FileRule{}
-	if configErr == nil && cfg != nil {
-		rules = cfg.FileRules
+	var rules []releaseconfig.FileRule
+	if pf.config != nil {
+		rules = pf.config.FileRules
 	}
-	pf.Classifications = classifyChangesWithHashes(root, pf.Changes, rules, nil, contentHashes)
-	if pf.Classifications == nil {
-		pf.Classifications = []FileClassification{}
-	}
+	pf.Classifications = classifyChangesWithHashes(root, pf.Changes, rules, contentHashes)
+	assignVersionGroups(pf.Classifications, pf.config)
 	pf.CanRelease = len(pf.BlockingIssues) == 0
 	return pf, nil
+}
+
+// Both the dashboard and release panel resolve the same active version files.
+// Only a full preflight checks their eligibility for the next commit.
+func (pf *Preflight) readConfiguredVersions(cfg *releaseconfig.Config) []string {
+	var versionFilePaths []string
+	configuredFiles := []releaseconfig.VersionFile{}
+	inactive := disabledOnlyVersionGroups(cfg)
+	for _, group := range cfg.VersionGroups {
+		if inactive[group.ID] {
+			continue
+		}
+		configuredFiles = append(configuredFiles, group.VersionFiles...)
+		for _, file := range group.VersionFiles {
+			versionFilePaths = append(versionFilePaths, file.Path)
+		}
+		if len(group.VersionFiles) == 0 && group.CurrentVersion != "" {
+			pf.CurrentVersions["versionGroup:"+group.ID] = group.CurrentVersion
+		}
+	}
+	for _, file := range (&executionPlan{VersionGroups: []planVersionGroup{{VersionFiles: configuredFiles}}}).versionFiles() {
+		value, readErr := readConfiguredVersion(pf.RepoRoot, file)
+		if readErr != nil {
+			pf.BlockingIssues = append(pf.BlockingIssues, Issue{Code: "version_file_invalid", Message: "无法读取版本文件：" + file.Path + "（" + readErr.Error() + "）"})
+			continue
+		}
+		pf.CurrentVersions[file.Path] = value
+	}
+	return versionFilePaths
 }
 
 func (s *Service) repositoryOperationActive(ctx context.Context, repo string) bool {
@@ -294,6 +293,20 @@ func (s *Service) ensureFrozenCommit(ctx context.Context, run *store.ReleaseRun)
 		return &Error{Code: "release_commit_missing", Message: "发布记录缺少已冻结的提交，请重新执行发布"}
 	}
 	head, err := s.git(ctx, run.RepoRoot, "rev-parse", "HEAD")
+	if plan, parseErr := parseExecutionPlan(run.ExecutionPlan); parseErr == nil && plan.Sync != nil && plan.Sync.Behind > 0 {
+		if err == nil && head == plan.Sync.LocalHead && validObjectID(run.CommitSHA) {
+			branch, branchErr := s.git(ctx, run.RepoRoot, "symbolic-ref", "HEAD")
+			commit, commitErr := s.git(ctx, run.RepoRoot, "show", "-s", "--format=%T %P", run.CommitSHA, "--")
+			expected := plan.CandidateTreeHash + " " + plan.Sync.RemoteHead
+			if plan.Sync.Ahead > 0 {
+				expected += " " + plan.Sync.LocalHead
+			}
+			if branchErr == nil && branch == "refs/heads/"+run.Branch && commitErr == nil && commit == expected {
+				return nil
+			}
+		}
+		return &Error{Code: "release_commit_changed", Message: "隔离发布提交或本地分支已变化，请重新预览。"}
+	}
 	if err != nil || head != run.CommitSHA {
 		return &Error{Code: "release_commit_changed", Message: "仓库当前提交已变化，请切回本次发布提交后再重试"}
 	}

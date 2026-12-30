@@ -4,16 +4,15 @@ package publisher
 
 import (
 	"os"
-	"path/filepath"
-	"strings"
 
+	"github.com/launcher-sidecar/internal/projectpath"
 	"golang.org/x/sys/windows"
 )
 
 // Holding a read-only, no-write/no-delete-sharing handle prevents replacement
 // or mutation between hashing and streaming on the supported desktop platform.
 func openLocalArtifactReadOnly(path string) (*os.File, error) {
-	name, err := windows.UTF16PtrFromString(localArtifactWindowsPath(path))
+	name, err := windows.UTF16PtrFromString(projectpath.WindowsPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -24,21 +23,6 @@ func openLocalArtifactReadOnly(path string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-// Direct Win32 file reads do not inherit os.Open's long-path conversion.
-func localArtifactWindowsPath(path string) string {
-	path = filepath.Clean(path)
-	if strings.HasPrefix(path, `\\?\`) {
-		return path
-	}
-	if strings.HasPrefix(path, `\\`) {
-		return `\\?\UNC\` + strings.TrimPrefix(path, `\\`)
-	}
-	if filepath.IsAbs(path) {
-		return `\\?\` + path
-	}
-	return path
-}
-
 func lockLocalArtifactDirectory(path string) (func(), error) {
-	return lockRecoveryDirectory(localArtifactWindowsPath(path))
+	return lockRecoveryDirectory(path)
 }

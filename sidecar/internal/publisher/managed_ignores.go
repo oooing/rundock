@@ -75,6 +75,10 @@ func parseManagedIgnores(raw []byte) (*ManagedIgnorePolicy, int, int, error) {
 	start, end := strings.Index(text, managedIgnoreStart), strings.Index(text, managedIgnoreEnd)
 	invalid := &Error{Code: "ignore_policy_modified", Message: "RunDock 的忽略规则被手动修改，已保留原内容。请核对 .gitignore 中的 RunDock 区块后重新加载。"}
 	if start == -1 && end == -1 {
+		// Until the user explicitly saves a group there are no RunDock rules.
+		for i := range policy.Groups {
+			policy.Groups[i].Enabled = false
+		}
 		return policy, -1, -1, nil
 	}
 	if start < 0 || end < start || strings.Count(text, managedIgnoreStart) != 1 || strings.Count(text, managedIgnoreEnd) != 1 {
@@ -117,9 +121,8 @@ func (s *Service) managedIgnoreRoot(ctx context.Context, appID string) (string, 
 	return filepath.Clean(canonicalRepositoryPath(root)), nil
 }
 
-// Called explicitly when opening the release form, not from read-only preflight
-// or notes generation. Git itself prunes untracked ignored directories before
-// any content hashing. No index, tracked file, commit or local output is removed.
+// Keep explicit initialization for legacy callers. Opening the release form,
+// preflight and notes generation only read the existing policy.
 func (s *Service) EnsureManagedIgnores(ctx context.Context, appID string) (*ManagedIgnorePolicy, error) {
 	return s.editManagedIgnores(ctx, appID, nil)
 }
@@ -154,12 +157,16 @@ func (s *Service) editManagedIgnores(ctx context.Context, appID string, req *Man
 	if req == nil && policy.Managed {
 		return policy, nil
 	}
+	if req == nil {
+		// Preserve the legacy explicit initialization endpoint.
+		policy.Groups = defaultIgnoreGroups()
+	}
 	if !s.reserve(root) {
 		return nil, &Error{Code: "release_in_progress", Message: "正在发布或检查，暂不能修改忽略清单；任务结束后再试。"}
 	}
 	defer s.release(root)
 	if req != nil {
-		if !policy.Managed || req.Revision == "" || req.Revision != policy.Revision {
+		if (!policy.Managed && !req.Enabled) || req.Revision == "" || req.Revision != policy.Revision {
 			return nil, &Error{Code: "ignore_policy_stale", Message: "忽略清单已变化，请重新加载后再操作。"}
 		}
 		found := false

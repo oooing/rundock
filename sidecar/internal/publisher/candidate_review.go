@@ -67,15 +67,7 @@ func (s *Service) ReviewCandidate(ctx context.Context, appID, candidateID string
 	cand.Request.SensitiveExceptions = next
 	cand.Binding = candidateBinding(cand.Request, pf, cfg)
 	cand.View.Classifications = cloneView(CandidateView{Classifications: cand.BaseClassifications}).Classifications
-	for i := range cand.View.Classifications {
-		for _, finding := range cand.View.SensitiveFindings {
-			if finding.Path == cand.View.Classifications[i].Path {
-				cand.View.Classifications[i].Category = CategorySensitive
-				cand.View.Classifications[i].SensitiveKind = finding.Kind
-				cand.View.Classifications[i].SelectedDefault = false
-			}
-		}
-	}
+	cand.View.markSensitive(false)
 	scopeReady := true
 	for i := range cand.AutomaticChecks {
 		check := &cand.AutomaticChecks[i]

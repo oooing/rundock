@@ -14,7 +14,6 @@ type Service struct {
 	delivery         *delivery.Engine
 	fileLocks        map[string]func()
 	runCancels       map[string]context.CancelFunc
-	cancelRequested  map[string]bool
 	candidateCommand func(context.Context, string, releaseconfig.CheckProfile) (string, string, string)
 	store            *store.Store
 	releaseConfig    *releaseconfig.Service
@@ -22,7 +21,10 @@ type Service struct {
 	targetRunner     commandRunner
 	mu               sync.Mutex
 	active           map[string]bool
-	restarting       bool // Serializes restart with all local build/check/release reservations.
+	cardSlots        chan struct{}
+	lastSync         map[string]syncUndo
+	restarting       bool // Exclusive desktop restart or takeover.
+	projectRestarts  int  // Managed restarts may overlap each other, never a release.
 	diagnostics      *diagnostics.Service
 	candidatesMu     sync.Mutex
 	candidates       map[string]*releaseCandidate
@@ -35,7 +37,13 @@ type Service struct {
 const releasePushTimeout = 2 * time.Minute
 
 func New(st *store.Store) *Service {
-	return &Service{delivery: delivery.New(st), store: st, releaseConfig: releaseconfig.New(st), runner: execRunner{}, targetRunner: execRunner{}, active: map[string]bool{}, candidates: map[string]*releaseCandidate{}}
+	return &Service{
+		delivery: delivery.New(st), store: st, releaseConfig: releaseconfig.New(st),
+		runner: execRunner{}, targetRunner: execRunner{},
+		// Shared across dashboards so simultaneous refreshes cannot multiply Git processes.
+		cardSlots: make(chan struct{}, 3),
+		active:    map[string]bool{}, candidates: map[string]*releaseCandidate{},
+	}
 }
 
 // SetDiagnostics injects the optional project-local diagnostic sink. Writing

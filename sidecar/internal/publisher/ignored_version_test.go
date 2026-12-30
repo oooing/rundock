@@ -110,7 +110,8 @@ func TestGitAddFailureRollsBackPartialIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	pf := &Preflight{RepoRoot: repo, Branch: "main", HeadSHA: head, StatusFingerprint: run.StatusFingerprint}
-	svc.execute(run, pf, []string{"tracked.txt", "selected-new.txt"}, "release", "")
+	jobCtx, done := svc.runContext(run.ID)
+	svc.execute(jobCtx, done, run, pf, []string{"tracked.txt", "selected-new.txt"}, "release", "")
 
 	completed, err := svc.store.GetReleaseRun(run.ID)
 	if err != nil {

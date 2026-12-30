@@ -376,10 +376,6 @@ func parseCommittedChanges(raw string) []CommittedFileChange {
 	return out
 }
 
-func statusFingerprint(repo, head, raw string, changes []FileChange) string {
-	return statusFingerprintWithHashes(head, raw, changes, fileHashes(repo, changes, nil))
-}
-
 // Hashes belong to this request only: never reuse them across preflights.
 func statusFingerprintWithHashes(head, raw string, changes []FileChange, contentHashes map[string]string) string {
 	raw = filterUntrackedDiagnosticsStatus(raw)
@@ -458,25 +454,6 @@ func latestTagForPrefix(tags []string, prefix string) (string, string) {
 		}
 	}
 	return bestTag, bestVersion
-}
-
-func remoteTagNames(raw string) []string {
-	seen := map[string]bool{}
-	tags := []string{}
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || !strings.HasPrefix(fields[1], "refs/tags/") {
-			continue
-		}
-		name := strings.TrimSuffix(strings.TrimPrefix(fields[1], "refs/tags/"), "^{}")
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		tags = append(tags, name)
-	}
-	sort.Strings(tags)
-	return tags
 }
 
 func nextPatch(values ...string) string {
@@ -732,23 +709,6 @@ func restoreFilesSafely(originals, expected map[string][]byte) []string {
 	return skipped
 }
 
-func fileHashes(repo string, changes []FileChange, excluded map[string]bool) map[string]string {
-	out, _ := fileHashesContext(context.Background(), repo, changes, excluded)
-	return out
-}
-
-func sameHashes(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
-}
-
 func runCheckCommand(ctx context.Context, runner commandRunner, repo, command string) (string, error) {
 	if strings.TrimSpace(command) == "" {
 		return "", nil
@@ -759,27 +719,18 @@ func runCheckCommand(ctx context.Context, runner commandRunner, repo, command st
 	return runner.Run(ctx, repo, "/bin/sh", "-lc", command)
 }
 
+var (
+	urlAuthRE     = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
+	secretQueryRE = regexp.MustCompile(`(?i)([?&](?:access_token|token|api_key|key|password|secret)=)[^&\s]+`)
+	authHeaderRE  = regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|basic)\s+)[^\s]+`)
+)
+
 func redact(text string) string {
-	re := regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
-	text = re.ReplaceAllString(text, `${1}***@`)
-	query := regexp.MustCompile(`(?i)([?&](?:access_token|token|api_key|key|password|secret)=)[^&\s]+`)
-	text = query.ReplaceAllString(text, `${1}***`)
-	header := regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|basic)\s+)[^\s]+`)
-	return header.ReplaceAllString(text, `${1}***`)
+	text = urlAuthRE.ReplaceAllString(text, `${1}***@`)
+	text = secretQueryRE.ReplaceAllString(text, `${1}***`)
+	return authHeaderRE.ReplaceAllString(text, `${1}***`)
 }
 
 func commandContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parent, timeout)
-}
-
-func replaceVersionForTest(content []byte, version string, cargo bool) ([]byte, bool) {
-	re := jsonVersionRE
-	if cargo {
-		re = cargoPackageRE
-	}
-	if !re.Match(content) {
-		return content, false
-	}
-	updated, ok := replaceFirstVersion(content, re, version)
-	return bytes.Clone(updated), ok
 }

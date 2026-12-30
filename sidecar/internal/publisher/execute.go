@@ -1,23 +1,19 @@
 package publisher
 
 import (
+	"context"
 	"fmt"
-	"github.com/launcher-sidecar/internal/delivery"
-	"github.com/launcher-sidecar/internal/diagnostics"
-	"github.com/launcher-sidecar/internal/releaseconfig"
-	"github.com/launcher-sidecar/internal/store"
 	"strings"
 	"time"
+
+	"github.com/launcher-sidecar/internal/releaseconfig"
+	"github.com/launcher-sidecar/internal/store"
 )
 
-func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []string, message, checkCommand string) {
+func (s *Service) execute(ctx context.Context, done func(), run *store.ReleaseRun, pf *Preflight, selected []string, message, checkCommand string) {
 	defer s.release(run.RepoRoot)
 	defer s.finishReleaseCandidate(run)
-	ctx, done := s.runContext(run.ID)
 	defer done()
-	releaseStarted := time.Now()
-	currentStage := ""
-	stageStarted := time.Time{}
 	committed := false
 	stagedByTool := false
 	originals := map[string][]byte{}
@@ -36,51 +32,25 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 		}
 	}
 	stagePaths := dedupe(append(append([]string{}, selected...), versionFiles...))
-	finishStage := func(status, severity, code, msg string) {
-		if currentStage == "" {
+	release := releaseExecution{service: s, ctx: ctx, run: run, plan: plan, started: time.Now()}
+	fail := release.fail
+	release.rollback = func() {
+		if committed {
 			return
 		}
-		kind := "performance"
-		if status == "failed" {
-			kind = "error"
+		if stagedByTool && len(stagePaths) > 0 {
+			// A cancelled job still owns its exact paths until rollback finishes.
+			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			s.unstageExactPaths(cleanup, run.RepoRoot, stagePaths)
+			cancel()
 		}
-		s.recordRelease(run, diagnostics.Event{
-			Kind: kind, Severity: severity, Source: "release", Operation: "release.stage",
-			Stage: currentStage, Status: status, DurationMS: time.Since(stageStarted).Milliseconds(),
-			ErrorCode: code, Message: msg,
-		})
-		currentStage = ""
-	}
-	fail := func(stage, code, msg string) {
-		if currentStage == "" {
-			stageStarted = releaseStarted
+		for _, path := range restoreFilesSafely(originals, expectedVersionWrites) {
+			s.log(run.ID, "stderr", "版本文件在发布期间又被修改，已保留现场且未自动覆盖："+path)
 		}
-		currentStage = stage
-		finishStage("failed", "error", code, msg)
-		if !committed {
-			if stagedByTool && len(stagePaths) > 0 {
-				s.unstageExactPaths(ctx, run.RepoRoot, stagePaths)
-			}
-			for _, path := range restoreFilesSafely(originals, expectedVersionWrites) {
-				s.log(run.ID, "stderr", "版本文件在发布期间又被修改，已保留现场且未自动覆盖："+path)
-			}
-		}
-		s.log(run.ID, "error", msg)
-		_ = s.store.UpdateReleaseRun(run.ID, "failed", stage, run.CommitSHA, code, msg, true)
 	}
-	setStage := func(stage string) {
-		finishStage("succeeded", "info", "", "发布阶段完成")
-		currentStage = stage
-		stageStarted = time.Now()
-		_ = s.store.UpdateReleaseRun(run.ID, "running", stage, run.CommitSHA, "", "", false)
-		s.log(run.ID, "event", stageText(stage))
-		s.recordRelease(run, diagnostics.Event{
-			Kind: "release", Severity: "info", Source: "release", Operation: "release.stage",
-			Stage: stage, Status: "started", Message: stageText(stage),
-		})
+	if !release.step("preparing") {
+		return
 	}
-
-	setStage("preparing")
 	if planErr != nil {
 		fail("preparing", "execution_plan_invalid", "冻结的发布执行计划无法读取")
 		return
@@ -100,19 +70,25 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 				s.log(run.ID, "event", notice)
 			}
 		}
-		if issue := s.checkReleaseBranch(ctx, run, pf.HeadSHA); issue != nil {
+		if plan.Sync != nil {
+			if err := s.verifyReleaseSync(ctx, run, plan.Sync); err != nil {
+				release.failWith("preparing", "remote_check_failed", err)
+				return
+			}
+			if plan.Sync.Behind > 0 {
+				s.log(run.ID, "event", "使用已验收的合并副本，本地分支和未提交的文件保持不变。")
+			}
+		} else if issue := s.checkReleaseBranch(ctx, run, plan, pf.HeadSHA); issue != nil {
 			fail("preparing", issue.Code, issue.Message)
 			return
 		}
 	}
 	if plan.hasDelivery() {
-		setStage("delivery_connecting")
+		if !release.step("delivery_connecting") {
+			return
+		}
 		if err := s.preflightDeliveryBuild(ctx, run, plan); err != nil {
-			code, message := delivery.ErrorInfo(err)
-			if typed, ok := err.(*Error); ok {
-				code, message = typed.Code, typed.Message
-			}
-			fail("delivery_connecting", code, message)
+			release.failWith("delivery_connecting", "", err)
 			return
 		}
 	}
@@ -125,7 +101,9 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 	}
 	currentHead, headErr := s.git(ctx, run.RepoRoot, "rev-parse", "HEAD")
 	currentStatus, statusErr := s.gitRaw(ctx, run.RepoRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-	if headErr != nil || statusErr != nil || statusFingerprint(run.RepoRoot, currentHead, currentStatus, parseChanges(currentStatus)) != pf.StatusFingerprint {
+	changes := parseChanges(currentStatus)
+	hashes, hashErr := fileHashesContext(ctx, run.RepoRoot, changes, nil)
+	if headErr != nil || statusErr != nil || hashErr != nil || statusFingerprintWithHashes(currentHead, currentStatus, changes, hashes) != pf.StatusFingerprint {
 		fail("preparing", "status_changed", "仓库内容已变化，请重新检查后再发布")
 		return
 	}
@@ -136,7 +114,9 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 			s.log(run.ID, "event", "使用已验收候选树提交，不改写工作区未选中文件")
 		}
 	} else if run.CreateTag {
-		setStage("versioning")
+		if !release.step("versioning") {
+			return
+		}
 		var err error
 		if plan.usesConfiguredVersionGroups() {
 			for _, group := range plan.VersionGroups {
@@ -169,42 +149,38 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 		s.log(run.ID, "event", "本次未创建版本 Tag，跳过版本文件更新")
 	}
 
-	setStage("checking")
-	if plan.CandidateID == "" {
+	if !release.step("checking") {
+		return
+	}
+	if plan.CandidateID == "" && plan.BuildMode != "github" && strings.TrimSpace(checkCommand) != "" {
 		checkBaseline, baselineErr := s.worktreeSnapshot(ctx, run.RepoRoot)
 		if baselineErr != nil {
 			fail("checking", "git_status_failed", "无法记录发布前检查的仓库状态")
 			return
 		}
-		if plan.BuildMode != "github" && strings.TrimSpace(checkCommand) != "" {
-			checkCtx, cancel := commandContext(ctx, 10*time.Minute)
-			out, checkErr := runCheckCommand(checkCtx, s.runner, run.RepoRoot, checkCommand)
-			cancel()
-			if strings.TrimSpace(out) != "" {
-				s.log(run.ID, "stdout", redact(out))
-			}
-			if checkErr != nil {
-				fail("checking", "checks_failed", "发布前检查命令失败")
-				return
-			}
-			afterCheck, statusErr := s.worktreeSnapshot(ctx, run.RepoRoot)
-			if statusErr != nil {
-				fail("checking", "git_status_failed", "无法检查发布前命令执行后的仓库状态")
-				return
-			}
-			if ok, changed := verifyBuildSideEffects(checkBaseline, afterCheck, nil); !ok {
-				fail("checking", "check_changed_tree", "发布前检查命令修改了仓库内容："+strings.Join(changed, "、"))
-				return
-			}
+		checkCtx, cancel := commandContext(ctx, 10*time.Minute)
+		out, checkErr := runCheckCommand(checkCtx, s.runner, run.RepoRoot, checkCommand)
+		cancel()
+		if strings.TrimSpace(out) != "" {
+			s.log(run.ID, "stdout", redact(out))
+		}
+		if checkErr != nil {
+			fail("checking", "checks_failed", "发布前检查命令失败")
+			return
+		}
+		afterCheck, statusErr := s.worktreeSnapshot(ctx, run.RepoRoot)
+		if statusErr != nil {
+			fail("checking", "git_status_failed", "无法检查发布前命令执行后的仓库状态")
+			return
+		}
+		if ok, changed := verifyBuildSideEffects(checkBaseline, afterCheck, nil); !ok {
+			fail("checking", "check_changed_tree", "发布前检查命令修改了仓库内容："+strings.Join(changed, "、"))
+			return
 		}
 	}
 	if len(plan.Targets) > 0 {
 		if err := s.executeTargetChecks(ctx, run, plan); err != nil {
-			if targetErr, ok := err.(*targetExecutionError); ok {
-				fail(targetErr.Stage, targetErr.Code, targetErr.Message)
-			} else {
-				fail("target_check", "target_execution_failed", err.Error())
-			}
+			release.failWith("target_check", "target_execution_failed", err)
 			return
 		}
 	}
@@ -214,28 +190,18 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 		return
 	}
 
-	setStage("committing")
+	if !release.step("committing") {
+		return
+	}
 	var sha string
 	if plan.CandidateID != "" {
-		if err := s.verifyAcceptedCandidate(ctx, run, plan, pf, selected); err != nil {
-			if typed, ok := err.(*Error); ok {
-				fail("committing", typed.Code, typed.Message)
-			} else {
-				fail("committing", "candidate_not_accepted", err.Error())
-			}
-			return
-		}
 		committedSHA, commitErr := s.commitAcceptedCandidate(ctx, run, plan, pf, message)
 		if commitErr != nil {
 			if committedSHA != "" {
 				run.CommitSHA = committedSHA
 				committed = true
 			}
-			if typed, ok := commitErr.(*Error); ok {
-				fail("committing", typed.Code, typed.Message)
-			} else {
-				fail("committing", "commit_failed", commitErr.Error())
-			}
+			release.failWith("committing", "commit_failed", commitErr)
 			return
 		}
 		sha = committedSHA
@@ -264,34 +230,22 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 	}
 	run.CommitSHA = sha
 	committed = true
-	_ = s.store.UpdateReleaseRun(run.ID, "running", "committing", sha, "", "", false)
-
-	if len(plan.Targets) > 0 {
-		setStage("building_targets")
-		if err := s.executeTargetPhase(ctx, run, plan, false); err != nil {
-			if targetErr, ok := err.(*targetExecutionError); ok {
-				fail(targetErr.Stage, targetErr.Code, targetErr.Message)
-			} else {
-				fail("building_targets", "target_execution_failed", err.Error())
-			}
-			return
-		}
+	if !release.checkpoint() || !release.targets(false) {
+		return
 	}
-
 	if plan.hasUndeliveredLocalArtifacts() {
-		setStage("local_saving")
+		if !release.step("local_saving") {
+			return
+		}
 		if err := s.sealUndeliveredLocalArtifacts(ctx, run, plan); err != nil {
-			if typed, ok := err.(*Error); ok {
-				fail("local_saving", typed.Code, typed.Message)
-			} else {
-				fail("local_saving", "local_artifact_save_failed", redact(err.Error()))
-			}
+			release.failWith("local_saving", "local_artifact_save_failed", err)
 			return
 		}
 	}
-
 	if plan.hasDelivery() {
-		setStage("delivery_preparing")
+		if !release.step("delivery_preparing") {
+			return
+		}
 		var beforeVerification worktreeSnapshot
 		if plan.CandidateID != "" {
 			var err error
@@ -302,12 +256,14 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 			}
 		}
 		if err := s.sealDeliveries(ctx, run, plan); err != nil {
-			s.failDelivery(run, "delivery_preparing", err)
+			release.failWith("delivery_preparing", "", err)
 			return
 		}
-		setStage("delivery_preflight")
+		if !release.step("delivery_preflight") {
+			return
+		}
 		if err := s.deliveryPreflight(ctx, run); err != nil {
-			s.failDelivery(run, "delivery_preflight", err)
+			release.failWith("delivery_preflight", "", err)
 			return
 		}
 		if beforeVerification != nil {
@@ -322,88 +278,17 @@ func (s *Service) execute(run *store.ReleaseRun, pf *Preflight, selected []strin
 			}
 		}
 	}
-	if run.CreateTag {
-		setStage("tagging")
-		for _, version := range releaseVersionsForRun(run, plan) {
-			if err := s.ensureFrozenTag(ctx, run, plan, version, false); err != nil {
-				if tagErr, ok := err.(*tagOperationError); ok {
-					fail("tagging", tagErr.Code, tagErr.Message)
-				} else {
-					fail("tagging", "tag_failed", err.Error())
-				}
-				return
-			}
-		}
+	if run.CreateTag && (!release.step("tagging") || !release.verifyTags("tagging", false)) {
+		return
 	}
 	if run.PushRemote {
-		setStage("pushing_branch")
-		pushCtx, cancelPush := commandContext(ctx, releasePushTimeout)
-		out, err := s.git(pushCtx, run.RepoRoot, "push", run.RemoteName, run.CommitSHA+":refs/heads/"+run.Branch)
-		cancelPush()
-		if err != nil {
-			fail("pushing_branch", "push_branch_failed", uploadFailureMessage(out, err))
+		if !release.push(nil) {
 			return
-		}
-		if run.CreateTag {
-			setStage("pushing_tag")
-			for _, version := range releaseVersionsForRun(run, plan) {
-				if err := s.ensureFrozenTag(ctx, run, plan, version, true); err != nil {
-					if tagErr, ok := err.(*tagOperationError); ok {
-						fail("pushing_tag", tagErr.Code, tagErr.Message)
-					} else {
-						fail("pushing_tag", "tag_failed", err.Error())
-					}
-					return
-				}
-				pushTagCtx, cancelTag := commandContext(ctx, releasePushTimeout)
-				out, err = s.git(pushTagCtx, run.RepoRoot, "push", run.RemoteName, "refs/tags/"+version.TagName)
-				cancelTag()
-				if err != nil {
-					fail("pushing_tag", "push_tag_failed", uploadFailureMessage(out, err))
-					return
-				}
-			}
 		}
 	} else {
 		s.log(run.ID, "event", "已保存在本机，未上传远程仓库")
 	}
-	if len(plan.Targets) > 0 {
-		setStage("publishing_targets")
-		if err := s.executeTargetPhase(ctx, run, plan, true); err != nil {
-			if targetErr, ok := err.(*targetExecutionError); ok {
-				fail(targetErr.Stage, targetErr.Code, targetErr.Message)
-			} else {
-				fail("publishing_targets", "target_execution_failed", err.Error())
-			}
-			return
-		}
+	if release.targets(true) {
+		release.complete()
 	}
-	if plan.hasDelivery() {
-		setStage("delivery_publish")
-		if err := s.publishDeliveries(ctx, run); err != nil {
-			s.failDelivery(run, "delivery_publish", err)
-			return
-		}
-	}
-	if automationHandoffApplies(run, plan) {
-		s.log(run.ID, "event", "已交给 GitHub "+automationAction(plan)+"："+strings.Join(releaseTagNames(releaseVersionsForRun(run, plan)), "、"))
-	} else if run.CreateTag && run.PushRemote {
-		s.log(run.ID, "event", "代码与 Tag 已推送："+strings.Join(releaseTagNames(releaseVersionsForRun(run, plan)), "、"))
-	} else if !run.CreateTag && run.PushRemote {
-		s.log(run.ID, "event", "代码提交与推送完成（未创建 Tag）")
-	} else if run.CreateTag {
-		s.log(run.ID, "event", "本地提交与 Tag 创建完成（未上传远程仓库）")
-	} else {
-		s.log(run.ID, "event", "本地代码提交完成（未上传远程仓库）")
-	}
-	_ = s.store.UpdateReleaseRun(run.ID, "succeeded", "completed", sha, "", "", true)
-	finishStage("succeeded", "info", "", "发布阶段完成")
-	s.recordRelease(run, diagnostics.Event{
-		Kind: "release", Severity: "info", Source: "release", Operation: "release.run",
-		Stage: "completed", Status: "succeeded", DurationMS: time.Since(releaseStarted).Milliseconds(),
-		Message: "发布流程完成", Context: map[string]any{
-			"commitSha": sha, "tagName": run.TagName, "targetVersion": run.TargetVersion,
-			"createTag": run.CreateTag, "pushRemote": run.PushRemote,
-		},
-	})
 }

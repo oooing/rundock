@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/launcher-sidecar/internal/accesslink"
@@ -100,6 +99,11 @@ func applyUpdate(a *store.App, b *updateAppBody) {
 
 // appView 把 App 与其运行态拼成前端需要的视图。
 func appView(a *store.App, s *Server) map[string]any {
+	known, err := s.Store.ListLatestServicesByApp(a.ID)
+	return s.projectView(a, known, err, s.readUpdateRecovery().forApp(s, a))
+}
+
+func (s *Server) projectView(a *store.App, knownServices []*store.AppService, historyErr error, update *projectUpdateRecovery) map[string]any {
 	row := map[string]any{
 		"id":            a.ID,
 		"iconUrl":       "/api/apps/" + url.PathEscape(a.ID) + "/icon?v=" + projecticon.Key(a.Cwd, a.EntryScript),
@@ -126,10 +130,14 @@ func appView(a *store.App, s *Server) map[string]any {
 		row["groupId"] = *a.GroupID
 	}
 	// 运行态优先于缓存状态
-	status := a.LastStatus
+	status := app.StatusStopped
+	if a.LastStatus == app.StatusFailed {
+		status = app.StatusFailed
+	}
 	runID := ""
 	pid := 0
-	if rt, ok := s.Manager.Registry.Get(a.ID); ok {
+	rt, active := s.Manager.Registry.Get(a.ID)
+	if active {
 		status = rt.GetStatus()
 		runID = rt.RunID
 		pid = rt.PID
@@ -144,21 +152,27 @@ func appView(a *store.App, s *Server) map[string]any {
 	row["runId"] = runID
 	row["pid"] = pid
 	// Only this active run can report live services; retain historical rows for logs.
-	var services []*store.AppService
+	services := []*store.AppService{}
 	if runID != "" {
-		services, _ = s.Store.ListServicesByRun(runID)
-	}
-	if services == nil {
-		services = []*store.AppService{}
+		// LatestServices already returned the newest record per port. Only
+		// the current run can add one, and older ports stay in knownServices.
+		for _, svc := range knownServices {
+			if svc.AppRunID == runID {
+				services = append(services, svc)
+			}
+		}
 	}
 	row["services"] = services
-	knownServices, _ := s.Store.ListLatestServicesByApp(a.ID)
 	if knownServices == nil {
 		knownServices = []*store.AppService{}
 	}
 	row["knownServices"] = knownServices
-	row["lastUrl"] = launcher.PreferredOpenURL(a.EntryScript, a.LastURL, services)
-	if check := s.observeRuntime(a); check != nil {
+	if runID != "" && rt.ProcessHandle != nil {
+		row["lastUrl"] = launcher.PreferredServiceURL(rt.OpenURL, a.LastURL, services)
+	} else if len(services) > 0 || s.webEntries == nil {
+		row["lastUrl"] = launcher.PreferredOpenURL(a.EntryScript, a.LastURL, services)
+	}
+	if check := s.observeWithHistory(a, knownServices, historyErr); check != nil {
 		row["runtimeCheck"] = check
 		switch check.State {
 		case "checking", "unknown":
@@ -166,88 +180,77 @@ func appView(a *store.App, s *Server) map[string]any {
 		case "running":
 			row["status"], row["pid"], row["services"] = "running", check.PID, check.Services
 			// Historical URLs whose ports are no longer listening are not live entries.
-			row["lastUrl"] = launcher.PreferredOpenURL(a.EntryScript, "", check.Services)
+			row["lastUrl"] = launcher.PreferredServiceURL(check.OpenURL, "", check.Services)
 		}
 	}
 	s.applyWebEntries(a, row)
-	row["updateRecovery"] = s.updateRecovery(a.ID)
+	row["updateRecovery"] = update
 	return row
 }
 
 // ----- 操作 -----
 
-func (s *Server) waitForStartTurn(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for ctx.Err() == nil {
-		if s.startupMu.TryLock() {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ticker.C:
-		}
-	}
-	return false
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request, id string) {
+	s.launchProject(w, r, id, false)
 }
 
-func (s *Server) handleStart(w http.ResponseWriter, r *http.Request, id string) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request, id string) {
+	s.launchProject(w, r, id, true)
+}
+
+func (s *Server) launchProject(w http.ResponseWriter, r *http.Request, id string, restart bool) {
+	if !s.beginOperation(w, r, id, !restart) {
 		return
 	}
-	if !s.waitForStartTurn(r.Context()) {
-		if r.Context().Err() == nil {
-			writeError(w, http.StatusConflict, "已有启停操作进行中，请稍后重试")
+	defer s.endOperation(id)
+	start, action := s.Launcher.Start, "started"
+	if restart {
+		if s.rejectUnmanagedControl(w, id) {
+			return
 		}
-		return
-	}
-	defer s.startupMu.Unlock()
-	if s.rejectUpdateRecovery(w, id) {
-		return
-	}
-	if r.Context().Err() != nil {
-		return
-	}
-	if s.closing.Load() {
-		writeError(w, http.StatusServiceUnavailable, "后台正在退出")
-		return
+		resume, err := s.Publisher.BeginProjectRestart()
+		if err != nil {
+			writeError(w, 409, err.Error())
+			return
+		}
+		defer resume()
+		start, action = s.Launcher.Restart, "restarted"
 	}
 	var body struct {
 		ConfirmedScriptHash string `json:"confirmedScriptHash"`
 	}
-	// body 可选：未传 body 时忽略
 	_ = readJSONOptional(r, &body)
-
-	// 启动前预检：校验脚本哈希、必要时同步派生字段或要求确认
+	// Confirmation and resource reservations must precede stopping the old run.
 	outcome, err := s.runPreflight(w, id, body.ConfirmedScriptHash)
-	if err != nil || outcome == outcomeAbort {
-		return // runPreflight 已写响应
+	if err != nil || outcome == outcomeAbort || r.Context().Err() != nil {
+		return
 	}
-	if err := s.Launcher.Start(context.Background(), id); err != nil {
+	a, err := s.Store.GetApp(id)
+	if err != nil || a == nil {
+		writeError(w, 409, "无法确认项目启动配置")
+		return
+	}
+	if !s.operations.claim(a) {
+		writeError(w, 409, "同一项目目录或端口已有启停操作，请稍后重试")
+		return
+	}
+	ctx := r.Context()
+	if restart {
+		// After stopping the old process, a closed tab must not cancel the replacement.
+		ctx = context.WithoutCancel(ctx)
+	}
+	if err := start(ctx, id); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.startResponse(id, outcome, "started"))
+	writeJSON(w, http.StatusOK, s.startResponse(id, outcome, action))
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, id string) {
-	if !s.startupMu.TryLock() {
-		writeError(w, 409, "已有启停操作进行中，请稍后重试")
+	if !s.beginOperation(w, r, id, false) {
 		return
 	}
-	defer s.startupMu.Unlock()
-	if s.rejectUpdateRecovery(w, id) {
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
+	defer s.endOperation(id)
 	if s.rejectUnmanagedControl(w, id) {
 		return
 	}
@@ -256,9 +259,6 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	response := map[string]any{"stopped": true}
-	if s.runtimeMonitor != nil {
-		_ = s.runtimeMonitor.refresh(r.Context())
-	}
 	if a, err := s.Store.GetApp(id); err == nil && a != nil {
 		response["app"] = appView(a, s)
 	}
@@ -283,46 +283,7 @@ func (s *Server) handleStopAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"stopped": stopped})
 }
 
-func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request, id string) {
-	if !s.startupMu.TryLock() {
-		writeError(w, 409, "已有启停操作进行中，请稍后重试")
-		return
-	}
-	defer s.startupMu.Unlock()
-	if s.rejectUpdateRecovery(w, id) {
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	var body struct {
-		ConfirmedScriptHash string `json:"confirmedScriptHash"`
-	}
-	_ = readJSONOptional(r, &body)
-
-	if s.rejectUnmanagedControl(w, id) {
-		return
-	}
-	resume, err := s.Publisher.BeginRestart()
-	if err != nil {
-		writeError(w, 409, err.Error())
-		return
-	}
-	defer resume()
-	// 重启预检：必须在停止旧进程之前完成（确认/同步不通过就不动旧进程）。
-	outcome, err := s.runPreflight(w, id, body.ConfirmedScriptHash)
-	if err != nil || outcome == outcomeAbort {
-		return
-	}
-	if err := s.Launcher.Restart(context.Background(), id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, s.startResponse(id, outcome, "restarted"))
-}
-
-// GET /api/apps/{id}/logs?since=<id>&limit=<n>&keyword=<kw>
+// GET /api/apps/{id}/logs?since=<id>&before=<id>&limit=<n>&keyword=<kw>
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -330,24 +291,22 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	// 取最近 run
 	run, err := s.Store.GetLatestRun(id)
-	if err != nil || run == nil {
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if run == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"logs": []any{}, "runId": ""})
 		return
 	}
-	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-	limit := 500
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil && n > 0 {
-			limit = n
-		}
+	q := r.URL.Query()
+	since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit = 500
 	}
-	keyword := r.URL.Query().Get("keyword")
-	var logs []*store.LogEntry
-	if keyword != "" {
-		logs, err = s.Store.SearchLogs(run.ID, keyword, limit)
-	} else {
-		logs, err = s.Store.RecentLogs(run.ID, since, limit)
-	}
+	logs, err := s.Store.LogPage(run.ID, q.Get("keyword"), since, before, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -396,6 +355,16 @@ func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request, id string
 	}
 	if url == "" {
 		writeError(w, http.StatusBadRequest, "尚未发现可打开的网页，请稍后重试；扩展或接口服务可能没有网页入口。")
+		return
+	}
+	var runID string
+	if s.Manager != nil && s.Manager.Registry.IsRunning(id) {
+		if rt, ok := s.Manager.Registry.Get(id); ok {
+			runID = rt.RunID
+		}
+	}
+	if !s.ownsWebAddress(a, runID, url) {
+		writeError(w, http.StatusConflict, "端口归属已变化或暂时无法确认，请等待项目状态刷新。")
 		return
 	}
 	// Recheck the exact requested page on click: a cached green card cannot
@@ -485,76 +454,58 @@ func (s *Server) handleServiceReidentify(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusNotFound, "service not found")
 		return
 	}
-	if err := s.Store.ResetServiceRoleToAuto(sid); err != nil {
+	// A cached address is not permission to probe a new owner. A slow
+	// response must not undo another manual edit or revive a superseded run.
+	current := func() bool {
+		rt, ok := s.Manager.Registry.Get(appID)
+		return ok && svc.AppRunID == rt.RunID && s.Launcher.OwnsListener(rt, svc.Port)
+	}
+	if !current() {
+		writeError(w, http.StatusConflict, "端口归属已变化或暂时无法确认，请等待项目状态刷新。")
+		return
+	}
+	a, err := s.Store.GetApp(appID)
+	if err != nil || a == nil {
+		writeError(w, http.StatusNotFound, "app not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	// A role is determined at the service root, not an old page path.
+	hr := probe.CheckRole(ctx, probe.JoinHostPort("localhost", svc.Port))
+	role, _ := s.Launcher.ClassifyService(svc.AppRunID, svc.Port, probe.DeclaredRoles(a.EntryScript)[svc.Port], hr)
+	if r.Context().Err() != nil {
+		return
+	}
+	if !current() {
+		writeError(w, http.StatusConflict, "端口归属已变化或暂时无法确认，请等待项目状态刷新。")
+		return
+	}
+	updated, err := s.Store.ResetServiceRoleToAuto(svc, string(role))
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// 同步重新探测：端口 + 响应头 + Title/CT。
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	hr := probe.CheckRole(ctx, svc.URL)
-	headers := map[string]string{}
-	var title string
-	var body string
-	if hr != nil {
-		if hr.Server != "" {
-			headers["Server"] = hr.Server
-		}
-		if hr.PoweredBy != "" {
-			headers["X-Powered-By"] = hr.PoweredBy
-		}
-		title = hr.Title
-		body = hr.Body
-	}
-	logs, _ := s.Store.SearchLogs(svc.AppRunID, strconv.Itoa(svc.Port), 20)
-	logHints := make([]string, 0, len(logs))
-	for _, entry := range logs {
-		logHints = append(logHints, entry.Text)
-	}
-	var declaredRole probe.Role
-	if a, _ := s.Store.GetApp(appID); a != nil {
-		declaredRole = probe.DeclaredRoles(a.EntryScript)[svc.Port]
-	}
-	role, _ := probe.Classify(probe.ClassifyInput{
-		Port:         svc.Port,
-		DeclaredRole: declaredRole,
-		Headers:      headers,
-		Title:        title,
-		BodyCT:       contentTypeOf(hr),
-		Body:         body,
-		LogHints:     logHints,
-	})
-	if _, err := s.Store.UpdateServiceRoleIfAuto(sid, string(role)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if !updated {
+		writeError(w, http.StatusConflict, "服务角色已变化，请刷新后重试。")
 		return
 	}
 	s.broadcastServices(appID)
 	writeJSON(w, http.StatusOK, map[string]string{"role": string(role), "roleSource": store.RoleSourceAuto})
 }
 
-// contentTypeOf 取 HealthResult 的 Content-Type，nil 安全。
-func contentTypeOf(hr *probe.HealthResult) string {
-	if hr == nil {
-		return ""
-	}
-	return hr.ContentType
-}
-
-// broadcastServices 广播某 app 的最新 services 列表（复用 app:services）。
 func (s *Server) broadcastServices(appID string) {
 	if s.Hub == nil {
 		return
 	}
-	svcs, err := s.Store.ListServicesByApp(appID)
-	if err != nil {
+	rt, ok := s.Manager.Registry.Get(appID)
+	if !ok || !s.Manager.Registry.IsRunning(appID) {
+		s.Hub.BroadcastStatus(appID, "", "", "")
 		return
 	}
-	run, _ := s.Store.GetLatestRun(appID)
-	runID := ""
-	if run != nil {
-		runID = run.ID
+	if current, err := s.Store.ListServicesByRun(rt.RunID); err == nil {
+		s.Hub.BroadcastServices(appID, rt.RunID, current)
 	}
-	s.Hub.BroadcastServices(appID, runID, svcs)
 }
 
 // openExternal 跨平台打开 URL 或目录。
@@ -571,14 +522,7 @@ func openExternal(target string) error {
 
 // ----- 字符串/切片默认值工具 -----
 
-func defaultStr(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
-}
-
-func defaultArgs(a []string) []string {
+func defaultStrings(a []string) []string {
 	if a == nil {
 		return []string{}
 	}
@@ -592,13 +536,6 @@ func defaultEnv(e map[string]string) map[string]string {
 	return e
 }
 
-func defaultTags(t []string) []string {
-	if t == nil {
-		return []string{}
-	}
-	return t
-}
-
 func dirOf(p string) string {
 	if p == "" {
 		return ""
@@ -609,11 +546,3 @@ func dirOf(p string) string {
 	}
 	return d
 }
-
-func hashOf(path string) (string, error) {
-	return hashFile(path)
-}
-
-// 占位：app 包别名引用，避免未使用
-var _ = app.StatusStopped
-var _ = strings.TrimSpace

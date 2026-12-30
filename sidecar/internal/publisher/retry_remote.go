@@ -24,7 +24,7 @@ func retryNeedsGitUpload(run *store.ReleaseRun, plan *executionPlan) bool {
 // Only commands that will actually run again need a renewed confirmation.
 // Git pushes are checked automatically; completed custom steps remain skipped.
 func retryCustomExternalTargets(run *store.ReleaseRun, plan *executionPlan, states []*store.ReleaseTargetRun) []string {
-	if run == nil || run.Status != "failed" || run.CommitSHA == "" || !retryableStage(run.Stage) || run.ErrorCode == "build_changed_tree" || plan == nil {
+	if !retryAllowed(run) || plan == nil {
 		return nil
 	}
 	byID := map[string]*store.ReleaseTargetRun{}
@@ -64,25 +64,32 @@ func retryCustomExternalTargets(run *store.ReleaseRun, plan *executionPlan, stat
 // a multi-version release. Object-only fetches keep HEAD, local tags, tracking
 // refs and FETCH_HEAD unchanged while letting us compare previously unseen
 // remote commits or annotated tag contents.
-func (s *Service) inspectRetryRemote(parent context.Context, run *store.ReleaseRun, plan *executionPlan) (*retryRemoteState, error) {
+func (s *Service) inspectRetryRemotes(parent context.Context, run *store.ReleaseRun, plan *executionPlan) ([]retryRemoteState, error) {
 	ctx, cancel := commandContext(parent, remotePreflightTimeout)
 	defer cancel()
-	if plan != nil && strings.TrimSpace(plan.RemoteURL) != "" {
-		currentRemote, err := s.git(ctx, run.RepoRoot, "remote", "get-url", run.RemoteName)
-		if err != nil {
-			return nil, retryRemoteError(ctx, currentRemote, err)
-		}
-		if redact(strings.TrimSpace(currentRemote)) != strings.TrimSpace(plan.RemoteURL) {
-			return nil, &Error{Code: "remote_destination_changed", Message: "远程仓库地址已改变，本次重试已停止。请重新发布以确认上传位置"}
-		}
+	urls, issue := s.frozenDestinations(ctx, run, plan)
+	if issue != nil {
+		return nil, issue
 	}
+	states := make([]retryRemoteState, len(urls))
+	for i, destination := range urls {
+		state, err := s.inspectRetryDestination(ctx, run, plan, destination)
+		if err != nil {
+			return nil, err
+		}
+		states[i] = *state
+	}
+	return states, nil
+}
+
+func (s *Service) inspectRetryDestination(ctx context.Context, run *store.ReleaseRun, plan *executionPlan, destination string) (*retryRemoteState, error) {
 	state := &retryRemoteState{uploadedTags: map[string]bool{}}
 	branchRef := "refs/heads/" + run.Branch
 	versions := []store.ReleaseVersion{}
 	if run.CreateTag {
 		versions = releaseVersionsForRun(run, plan)
 	}
-	args := []string{"ls-remote", run.RemoteName, branchRef}
+	args := []string{"ls-remote", destination, branchRef}
 	for _, version := range versions {
 		args = append(args, "refs/tags/"+version.TagName, "refs/tags/"+version.TagName+"^{}")
 	}
@@ -91,11 +98,12 @@ func (s *Service) inspectRetryRemote(parent context.Context, run *store.ReleaseR
 		return nil, retryRemoteError(ctx, raw, err)
 	}
 	refs := map[string]string{}
-	for _, line := range strings.Split(raw, "\n") {
+	for _, line := range nonEmptyLines(raw) {
 		parts := strings.Fields(line)
-		if len(parts) == 2 {
-			refs[parts[1]] = parts[0]
+		if len(parts) != 2 || !validObjectID(parts[0]) || !contains(args[2:], parts[1]) || refs[parts[1]] != "" {
+			return nil, &Error{Code: "remote_check_failed", Message: "上传目标返回了无法确认的版本记录，已停止上传"}
 		}
+		refs[parts[1]] = parts[0]
 	}
 	for _, version := range versions {
 		ref := "refs/tags/" + version.TagName
@@ -113,7 +121,7 @@ func (s *Service) inspectRetryRemote(parent context.Context, run *store.ReleaseR
 		}
 		if remoteObject != localObject {
 			if _, err := s.git(ctx, run.RepoRoot, "cat-file", "-e", remoteObject); err != nil {
-				if out, err := s.fetchRetryObject(ctx, run, ref); err != nil {
+				if out, err := s.fetchRetryObject(ctx, run, destination, ref); err != nil {
 					return nil, retryRemoteError(ctx, out, err)
 				}
 			}
@@ -143,7 +151,7 @@ func (s *Service) inspectRetryRemote(parent context.Context, run *store.ReleaseR
 		return state, nil
 	}
 	if _, err := s.git(ctx, run.RepoRoot, "cat-file", "-e", remoteBranch+"^{commit}"); err != nil {
-		if out, err := s.fetchRetryObject(ctx, run, branchRef); err != nil {
+		if out, err := s.fetchRetryObject(ctx, run, destination, branchRef); err != nil {
 			return nil, retryRemoteError(ctx, out, err)
 		}
 	}
@@ -163,8 +171,8 @@ func (s *Service) inspectRetryRemote(parent context.Context, run *store.ReleaseR
 	return nil, &Error{Code: "remote_branch_diverged", Message: "远端分支已有不同的更新，本次没有继续上传。请同步代码后重新发布，以免覆盖他人的提交"}
 }
 
-func (s *Service) fetchRetryObject(ctx context.Context, run *store.ReleaseRun, ref string) (string, error) {
-	return s.git(ctx, run.RepoRoot, "fetch", "--refmap=", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", run.RemoteName, ref)
+func (s *Service) fetchRetryObject(ctx context.Context, run *store.ReleaseRun, destination, ref string) (string, error) {
+	return s.git(ctx, run.RepoRoot, "fetch", "--refmap=", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", destination, ref)
 }
 
 func retryTagConflict(tag string) *Error {

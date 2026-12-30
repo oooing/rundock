@@ -14,6 +14,27 @@ import (
 	"github.com/launcher-sidecar/internal/store"
 )
 
+func classifyOne(repo string, change FileChange, rules []releaseconfig.FileRule) FileClassification {
+	return classifyOneWithHash(repo, change, rules, "")
+}
+
+func defaultSelectedPaths(items []FileClassification) []string {
+	out := []string{}
+	for _, item := range items {
+		if item.SelectedDefault && item.Category != CategorySensitive && item.Category != CategoryLocal {
+			out = append(out, item.Path)
+		}
+	}
+	return out
+}
+
+func replaceVersionForTest(content []byte, version string, cargo bool) ([]byte, bool) {
+	if cargo {
+		return replaceFirstVersion(content, cargoPackageRE, version)
+	}
+	return replaceFirstVersion(content, jsonVersionRE, version)
+}
+
 const testReleaseNotes = "## 优化\n- 完善发布流程"
 
 func frozenTagExecutionPlan(pushRemote bool, versions ...store.ReleaseVersion) *executionPlan {

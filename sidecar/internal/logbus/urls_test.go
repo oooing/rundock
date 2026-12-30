@@ -50,8 +50,8 @@ func TestPortFromURL(t *testing.T) {
 		"http://localhost:0/":           0,
 	}
 	for u, want := range cases {
-		if got := portFromURL(u); got != want {
-			t.Errorf("portFromURL(%q) = %d want %d", u, got, want)
+		if got := PortFromURL(u); got != want {
+			t.Errorf("PortFromURL(%q) = %d want %d", u, got, want)
 		}
 	}
 }

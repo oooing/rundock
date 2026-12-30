@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '@/api/http'
+import { openExternalURL } from '@/tauri/window'
 import { getBaseURL } from '@/api/base'
 import { wsClient } from '@/api/ws'
 import { tr } from '@/i18n'
@@ -81,7 +82,7 @@ async function dismiss(alert: CloudBuildStatus) {
 }
 async function open(alert: CloudBuildStatus) {
   errors.value[alert.alertKey] = ''
-  try { await api.openURL(alert.appId, alert.url) }
+  try { await openExternalURL(alert.url) }
   catch { errors.value[alert.alertKey] = tr('未能打开 GitHub，请复制链接到浏览器查看。') }
 }
 function buildNumber(url: string) { return /\/actions\/runs\/(\d+)/.exec(url)?.[1] || '' }
@@ -108,7 +109,7 @@ onMounted(() => {
   } catch { /* Storage may be disabled. */ }
   unsubscribe = wsClient.on(message => { if (message.type === 'cloud:build' || message.type === 'hello') void poll() })
   document.addEventListener('visibilitychange', onVisible)
-  void poll()
+  timer = setTimeout(poll, 350)
 })
 onUnmounted(() => { disposed = true; unsubscribe?.(); document.removeEventListener('visibilitychange', onVisible); if (timer) clearTimeout(timer) })
 </script>

@@ -55,4 +55,18 @@ func TestReleasePreparationRecoveryAndConflict(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Revision != 3 || rows[0].Status != "error" || string(rows[0].Draft) != string(p.Draft) {
 		t.Fatalf("lost recovery: %+v %v", rows, err)
 	}
+	// A lost response may leave the preparation in error even after commit.
+	for _, id := range []string{"run-1", "run-2"} {
+		if err = s.CreateReleaseRun(&ReleaseRun{ID: id, AppID: "app", RepoRoot: t.TempDir(), Stage: "completed", Status: "succeeded", ExecutionPlan: json.RawMessage(`{"candidateId":"cand-1"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err = s.ListReleasePreparations("app")
+	if err != nil || len(rows) != 1 || rows[0].RunID != "run-2" || rows[0].Status != "submitted" || rows[0].Revision != 3 {
+		t.Fatalf("run lookup: %+v %v", rows, err)
+	}
+	replay, err := s.ReleaseForCandidate("app", "cand-1")
+	if err != nil || replay == nil || replay.ID != rows[0].RunID {
+		t.Fatalf("replay mismatch: %+v %v", replay, err)
+	}
 }

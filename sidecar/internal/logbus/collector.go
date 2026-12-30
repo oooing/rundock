@@ -1,6 +1,8 @@
 package logbus
 
 import (
+	"log"
+	"strconv"
 	"sync"
 	"time"
 
@@ -8,7 +10,7 @@ import (
 )
 
 // Collector 绑定到一个 app run，采集其 stdout/stderr 并落库 + 解析事件。
-// 它提供 OnStdout/OnStderr 两个回调，可直接传给 proc.Start。
+// 每个终端读取批次只提交一次，所有回调均在事务外调用。
 type Collector struct {
 	AppID string
 	RunID string
@@ -18,53 +20,38 @@ type Collector struct {
 	// OnEvent 在解析出事件时回调（由 launcher 注入，用于触发状态机/URL 识别）。
 	OnEvent func(*Collector, Event)
 
-	// OnURL 每发现一个本地 URL 回调一次（launcher 收集 candidateURLs 做多端口发现）。
-	OnURL func(*Collector, string)
-
 	// OnLog 在日志完成 SQLite 持久化和广播后收到一份副本。它用于把需要
 	// 长期保留的错误/性能事件异步写入项目诊断档案；回调不得阻塞日志管道。
 	OnLog func(*Collector, string, string, string)
 
-	mu sync.Mutex
+	mu   sync.Mutex
+	keep int
+	hot  int
 }
 
 // NewCollector 创建采集器。
 func NewCollector(st *store.Store, hub *Hub, appID, runID string) *Collector {
-	return &Collector{store: st, hub: hub, AppID: appID, RunID: runID}
-}
-
-// OnStdout 处理一行 stdout。落库 + 解析事件 + 广播。
-func (c *Collector) OnStdout(line string) {
-	c.ingest("stdout", line)
-}
-
-// OnStderr 处理一行 stderr。
-func (c *Collector) OnStderr(line string) {
-	c.ingest("stderr", line)
-}
-
-func (c *Collector) ingest(stream, line string) {
-	if line == "" {
-		return
+	keep, err := strconv.Atoi(st.GetSetting("log_retention_per_run", "5000"))
+	if err != nil || keep <= 0 {
+		keep = 5000
 	}
-	level := InferLevel(stream, line)
-	c.writeAndBroadcast(stream, level, line)
+	return &Collector{store: st, hub: hub, AppID: appID, RunID: runID, keep: keep}
+}
 
-	// 解析事件
-	events := ParseLine(line)
-	for _, ev := range events {
-		if c.hub != nil {
-			c.hub.BroadcastEvent(c.AppID, c.RunID, ev)
+// OnOutput handles a terminal read in order. A callback may itself log.
+func (c *Collector) OnOutput(lines []string) {
+	entries := make([]store.LogEntry, 0, len(lines))
+	for _, line := range lines {
+		if line != "" {
+			entries = append(entries, store.LogEntry{Stream: "stdout", Level: InferLevel("stdout", line), Text: line})
 		}
-		if c.OnEvent != nil {
-			c.OnEvent(c, ev)
-		}
-		// 每个本地 URL 都回调（多服务：backend+frontend 不能只收第一个）。
-		// last_url 等“只取首次”的语义由 launcher 侧自行去重。
-		if ev.Kind == EventURLListen && ev.URL != "" {
-			if c.OnURL != nil {
-				c.OnURL(c, ev.URL)
-			}
+	}
+	c.persist(entries)
+	for i := range entries {
+		entry := &entries[i]
+		c.notify(entry)
+		for _, ev := range ParseLine(entry.Text) {
+			c.EmitEvent(ev)
 		}
 	}
 }
@@ -84,7 +71,9 @@ func (c *Collector) EmitLog(stream, level, text string) {
 	if text == "" {
 		return
 	}
-	c.writeAndBroadcast(stream, level, text)
+	entries := []store.LogEntry{{Stream: stream, Level: level, Text: text}}
+	c.persist(entries)
+	c.notify(&entries[0])
 }
 
 // Info / Warn / Error / Debug 是 event 流的便捷方法，便于 launcher 写诊断日志。
@@ -93,24 +82,56 @@ func (c *Collector) Warn(text string)  { c.EmitLog("event", "warn", text) }
 func (c *Collector) Error(text string) { c.EmitLog("event", "error", text) }
 func (c *Collector) Debug(text string) { c.EmitLog("event", "debug", text) }
 
-func (c *Collector) writeAndBroadcast(stream, level, text string) {
+// Only compact this run. Keep a full block between compactions, then
+// drain the remainder when the run ends. Never discard on write failure.
+func (c *Collector) persist(entries []store.LogEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ts := time.Now().UTC().Format(time.RFC3339Nano)
-	id, err := c.store.InsertLog(c.RunID, stream, level, text)
-	if err != nil {
-		// 落库失败仍尝试广播（id=0），前端可用 ts+text 兜底去重。
-		id = 0
+	for i := range entries {
+		entries[i].AppRunID = c.RunID
+		entries[i].Ts = ts
+	}
+	if err := c.store.InsertLogs(c.RunID, entries); err != nil {
+		log.Printf("process log write failed for run %s: %v", c.RunID, err)
+		for i := range entries {
+			entries[i].ID = 0
+		}
+	} else {
+		c.hot += len(entries)
+		if c.hot-c.keep >= store.LogBlockSize {
+			c.archive()
+		}
 	}
 	if c.hub != nil {
-		c.hub.BroadcastLog(c.AppID, &store.LogEntry{
-			ID:       id,
-			AppRunID: c.RunID,
-			Ts:       ts,
-			Stream:   stream,
-			Level:    level,
-			Text:     text,
-		})
+		for i := range entries {
+			c.hub.BroadcastLog(c.AppID, &entries[i])
+		}
 	}
+}
+
+func (c *Collector) notify(entry *store.LogEntry) {
 	if c.OnLog != nil {
-		c.OnLog(c, stream, level, text)
+		c.OnLog(c, entry.Stream, entry.Level, entry.Text)
+	}
+}
+
+func (c *Collector) archive() bool {
+	n, err := c.store.ArchiveLogs(c.RunID, c.keep)
+	if err != nil {
+		log.Printf("log archive postponed for run %s: %v", c.RunID, err)
+		return false
+	}
+	c.hot -= n
+	return n > 0
+}
+
+func (c *Collector) Finish() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.hot > c.keep && c.archive() {
 	}
 }

@@ -27,18 +27,6 @@ func (s *Server) handleReleasePreparations(w http.ResponseWriter, r *http.Reques
 		}
 		for i := range rows {
 			p := &rows[i]
-			if p.CandidateID != "" {
-				run, err := s.Store.ReleaseForCandidate(appID, p.CandidateID)
-				if err != nil {
-					writeError(w, 500, "无法确认上次提交结果")
-					return
-				}
-				if run != nil {
-					p.RunID = run.ID
-					p.Status = "submitted"
-					continue
-				}
-			}
 			// A persisted ready flag never authorizes publication after restart.
 			if p.Status != "submitted" && p.Status != "dismissed" && p.CandidateID != "" {
 				if _, err := s.Publisher.GetCandidate(appID, p.CandidateID); err != nil {

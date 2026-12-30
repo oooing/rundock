@@ -68,7 +68,7 @@ func ParseLine(line string) []Event {
 	urls := ExtractURLs(line)
 	for _, u := range urls {
 		events = append(events, Event{Kind: EventURLListen, URL: u, Text: line})
-		if p := portFromURL(u); p > 0 {
+		if p := PortFromURL(u); p > 0 {
 			events = append(events, Event{Kind: EventPortListen, Port: p, Text: line})
 		}
 	}
@@ -157,8 +157,8 @@ func portFromHostPort(s string) int {
 	return validPort(port)
 }
 
-// portFromURL 从 URL 中抽端口，无端口返回 0。
-func portFromURL(u string) int {
+// PortFromURL 从 URL 中抽端口，无端口返回 0。
+func PortFromURL(u string) int {
 	parsed, ok := parseHTTPURL(u)
 	if !ok {
 		return 0

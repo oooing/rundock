@@ -9,9 +9,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 const localSnapshotFilesLimit = 100000
@@ -78,7 +79,7 @@ func (s *Service) localSourceFiles(ctx context.Context, root string) ([]string, 
 				return nil
 			}
 			info, err := os.Lstat(path)
-			if err != nil || isPathLink(info) {
+			if err != nil || projectpath.IsLink(info) {
 				return fmt.Errorf("源码包含目录链接或无法读取的文件：%s", rel)
 			}
 			if !entry.IsDir() {
@@ -96,7 +97,6 @@ func (s *Service) localSourceFiles(ctx context.Context, root string) ([]string, 
 	if len(out) > localSnapshotFilesLimit {
 		return nil, &Error{Code: "local_snapshot_failed", Message: "源码文件超过安全快照上限，请缩小项目目录"}
 	}
-	sort.Strings(out)
 	return dedupe(out), nil
 }
 
@@ -121,9 +121,11 @@ func (s *Service) createLocalSnapshot(ctx context.Context, root string, outputPa
 			snapshot.cleanup()
 		}
 	}()
+	buffer := make([]byte, 64*1024)
+	outputs := compileArtifacts(outputPatterns)
 	var total int64
 	for _, rel := range files {
-		if localSnapshotExcluded(rel) || matchesAnyArtifact(rel, outputPatterns) {
+		if outputs.matches(rel) {
 			continue // Old declared outputs are never accepted as a new build result.
 		}
 		path, pathErr := secureProjectPath(root, rel, false)
@@ -133,136 +135,134 @@ func (s *Service) createLocalSnapshot(ctx context.Context, root string, outputPa
 		if pathErr != nil || strings.Contains(rel, ":") {
 			return nil, &Error{Code: "local_snapshot_failed", Message: "源码路径无效或经过链接：" + rel}
 		}
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || isPathLink(info) {
-			return nil, &Error{Code: "local_snapshot_failed", Message: "源码包含非普通文件或子模块：" + rel}
-		}
-		total += info.Size()
-		if total > localSnapshotBytesLimit {
-			return nil, &Error{Code: "local_snapshot_failed", Message: "源码超过 2 GB 安全快照上限，请移除构建缓存或缩小项目目录"}
-		}
 		destination := filepath.Join(snapshot.Root, filepath.FromSlash(rel))
 		if err = os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 			return nil, err
 		}
-		hash, err := copyLocalSource(ctx, path, destination, info.Mode().Perm())
+		digest := sha256.New()
+		err = readStableSource(ctx, path, func(in *os.File, info fs.FileInfo) error {
+			if info.Size() > localSnapshotBytesLimit-total {
+				return &Error{Code: "local_snapshot_failed", Message: "源码超过 2 GB 安全快照上限，请移除构建缓存或缩小项目目录"}
+			}
+			total += info.Size()
+			return copySource(ctx, in, info, destination, digest, buffer)
+		})
 		if err != nil {
+			if _, ok := err.(*Error); ok {
+				return nil, err
+			}
 			return nil, &Error{Code: "local_snapshot_failed", Message: "复制源码失败：" + rel}
 		}
-		snapshot.Files[rel] = hash
+		snapshot.Files[rel] = hex.EncodeToString(digest.Sum(nil))
 	}
 	current, err := s.localSourceFiles(ctx, root)
 	if err != nil {
 		return nil, err
 	}
+	// localSourceFiles returns sorted, unique paths. Verify the entire set,
+	// including new files and tracked deletions, while hashing it in that order.
+	hash := sha256.New()
+	verified := 0
 	for _, rel := range current {
-		if localSnapshotExcluded(rel) || matchesAnyArtifact(rel, outputPatterns) {
+		if outputs.matches(rel) {
 			continue
 		}
 		path, err := secureProjectPath(root, rel, false)
 		if os.IsNotExist(err) {
 			continue
 		}
-		if err != nil {
+		want, present := snapshot.Files[rel]
+		if err != nil || !present {
 			return nil, &Error{Code: "local_snapshot_changed", Message: "复制期间源码路径发生变化，请重新构建"}
 		}
-		digest, err := localSourceHash(ctx, path)
-		if err != nil || snapshot.Files[rel] != digest {
+		digest, _, err := sourceDigest(ctx, path, buffer)
+		if err != nil || digest != want {
 			return nil, &Error{Code: "local_snapshot_changed", Message: "复制期间源码发生变化，请重新构建"}
 		}
+		fmt.Fprintf(hash, "%s\x00%s\x00", rel, digest)
+		verified++
 	}
-	// Include paths as well as bytes. A file disappearing during the copy is stale.
-	for rel, digest := range snapshot.Files {
-		path, err := secureProjectPath(root, rel, false)
-		if err != nil {
-			return nil, &Error{Code: "local_snapshot_changed", Message: "复制期间源码文件消失，请重新构建"}
-		}
-		actual, err := localSourceHash(ctx, path)
-		if err != nil || actual != digest {
-			return nil, &Error{Code: "local_snapshot_changed", Message: "复制期间源码发生变化，请重新构建"}
-		}
-	}
-	paths := make([]string, 0, len(snapshot.Files))
-	for rel := range snapshot.Files {
-		paths = append(paths, rel)
-	}
-	sort.Strings(paths)
-	hash := sha256.New()
-	for _, rel := range paths {
-		fmt.Fprintf(hash, "%s\x00%s\x00", rel, snapshot.Files[rel])
+	if verified != len(snapshot.Files) {
+		return nil, &Error{Code: "local_snapshot_changed", Message: "复制期间源码文件消失，请重新构建"}
 	}
 	snapshot.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	failed = false
 	return snapshot, nil
 }
 
-type localContextReader struct {
-	ctx context.Context
-	in  io.Reader
-}
-
-func (r localContextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+// Always read from the handle we inspected. Reject replacements, links and
+// concurrent writes before using the copied bytes or their digest.
+func readStableSource(ctx context.Context, path string, read func(*os.File, fs.FileInfo) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return r.in.Read(p)
-}
-
-func copyLocalSource(ctx context.Context, source, destination string, mode fs.FileMode) (string, error) {
-	before, err := os.Lstat(source)
-	if err != nil || !before.Mode().IsRegular() || isPathLink(before) {
-		return "", fmt.Errorf("源码文件类型已变化")
-	}
-	in, err := os.Open(source)
-	if err != nil {
-		return "", err
-	}
-	defer in.Close()
-	opened, err := in.Stat()
-	if err != nil || !os.SameFile(before, opened) {
-		return "", fmt.Errorf("源码在打开期间已被替换")
-	}
-	out, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return "", err
-	}
-	hash := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(out, hash), localContextReader{ctx, in})
-	closeErr := out.Close()
-	if copyErr != nil {
-		return "", copyErr
-	}
-	after, err := os.Lstat(source)
-	if err != nil || isPathLink(after) || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return "", fmt.Errorf("源码在复制期间已变化")
-	}
-	return hex.EncodeToString(hash.Sum(nil)), closeErr
-}
-
-func localSourceHash(ctx context.Context, path string) (string, error) {
 	before, err := os.Lstat(path)
-	if err != nil || !before.Mode().IsRegular() || isPathLink(before) {
-		return "", fmt.Errorf("源码文件类型已变化")
+	if err != nil || !before.Mode().IsRegular() || projectpath.IsLink(before) {
+		return fmt.Errorf("源码文件类型已变化")
 	}
 	in, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer in.Close()
 	opened, err := in.Stat()
-	if err != nil || !os.SameFile(before, opened) {
-		return "", fmt.Errorf("源码在打开期间已被替换")
+	if err != nil || !sameSource(before, opened) {
+		return fmt.Errorf("源码在打开期间已被替换")
 	}
-	hash := sha256.New()
-	_, err = io.Copy(hash, localContextReader{ctx, in})
-	if err != nil {
-		return "", err
+	if err := read(in, opened); err != nil {
+		return err
 	}
 	after, err := os.Lstat(path)
-	if err != nil || isPathLink(after) || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return "", fmt.Errorf("源码在读取期间已变化")
+	if err != nil || projectpath.IsLink(after) || !sameSource(opened, after) {
+		return fmt.Errorf("源码在读取期间已变化")
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return ctx.Err()
+}
+
+func sameSource(before, after fs.FileInfo) bool {
+	return os.SameFile(before, after) && before.Mode() == after.Mode() && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+}
+
+// A growing source must not exceed the inspected size or the snapshot budget.
+// When writing a new file, optionally hash exactly the bytes that were copied.
+func copySource(ctx context.Context, in *os.File, info fs.FileInfo, dest string, digest io.Writer, buffer []byte) error {
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	var writer io.Writer = out
+	if digest != nil {
+		writer = io.MultiWriter(out, digest)
+	}
+	err = streamSource(ctx, writer, in, info.Size(), buffer)
+	closeErr := out.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func streamSource(ctx context.Context, out io.Writer, in *os.File, size int64, buffer []byte) error {
+	reader := contextHashReader{ctx, io.LimitReader(in, size)}
+	n, err := io.CopyBuffer(out, reader, buffer)
+	if err == nil && n != size {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// Size and digest are observations of the same file.
+func sourceDigest(ctx context.Context, path string, buffer []byte) (string, int64, error) {
+	hash := sha256.New()
+	var size int64
+	err := readStableSource(ctx, path, func(in *os.File, info fs.FileInfo) error {
+		size = info.Size()
+		return streamSource(ctx, hash, in, size, buffer)
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), size, nil
 }
 
 func (snapshot *localBuildSnapshot) cleanup() {

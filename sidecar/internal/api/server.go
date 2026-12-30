@@ -25,7 +25,8 @@ import (
 
 // Server 汇总所有依赖。
 type Server struct {
-	startupMu          sync.Mutex
+	startupMu          sync.RWMutex
+	operations         projectOperations
 	closing            atomic.Bool
 	restartRequested   atomic.Bool
 	instanceID         string
@@ -102,6 +103,7 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/api/import/discover", s.handleDiscoverImport)
 	mux.HandleFunc("/api/apps", s.handleApps)
+	mux.HandleFunc("/api/git-summaries", s.handleGitSummaries)
 	mux.HandleFunc("/api/apps/reorder", s.handleAppsReorder)
 	mux.HandleFunc("/api/apps/", s.handleAppReleasePrep) // /api/apps/{id}...
 	mux.HandleFunc("/api/releases/", s.handleReleaseDetail)
@@ -130,10 +132,12 @@ func (s *Server) ListenAndServe(addr string) (int, error) {
 	cloudCtx, cloudCancel := context.WithCancel(context.Background())
 	s.cloudCancel = cloudCancel
 	s.cloudDone = make(chan struct{})
-	s.runtimeMonitor = &runtimeMonitor{gate: make(chan struct{}, 1), read: s.readProjectRuntimeSnapshot}
-	s.Launcher.BeforeStart = s.checkBeforeStart
+	s.runtimeMonitor = &runtimeMonitor{gate: make(chan struct{}, 1), wake: make(chan struct{}, 1), read: s.readProjectRuntimeSnapshot}
+	s.Launcher.OnSpawn = s.runtimeMonitor.requestScan
+	s.Manager.OnExit = s.runtimeMonitor.endedRun
+	s.Launcher.BeforeStart = s.validateLaunch
 	s.Launcher.FilterServiceProcesses = s.filterServiceProcesses
-	s.Launcher.AuxiliaryServiceProcesses = s.auxiliaryServiceProcesses
+	s.Launcher.ClassifyServiceProcesses = s.classifyServiceProcesses
 	s.runtimeDone = make(chan struct{})
 	go func() { defer close(s.runtimeDone); s.monitorRuntime(cloudCtx) }()
 	go func() { defer close(s.cloudDone); s.Publisher.MonitorCloudBuilds(cloudCtx) }()
@@ -160,6 +164,9 @@ func (s *Server) Shutdown() error {
 		shutdownErr = s.httpSrv.Shutdown(ctx)
 		cancel()
 	}
+	if s.webEntries != nil {
+		s.webEntries.close()
+	}
 	if s.Publisher != nil {
 		s.Publisher.Close()
 	}
@@ -175,7 +182,16 @@ func (s *Server) Shutdown() error {
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Add("Vary", "Origin")
+		origin := r.Header.Get("Origin")
+		if !s.trustedOrigin(r) && !isPassiveRead(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			writeError(w, http.StatusForbidden, "只允许从 RunDock 本机界面执行此操作")
+			return
+		}
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == "OPTIONS" {

@@ -14,6 +14,14 @@ import (
 	"github.com/launcher-sidecar/internal/store"
 )
 
+func (s *Service) freezeExecutionPlan(ctx context.Context, appID, repoRoot string, selections []store.ReleaseTargetSelection) (*executionPlan, error) {
+	cfg, err := s.releaseConfig.Get(ctx, appID)
+	if err != nil {
+		return nil, &Error{Code: "release_config_invalid", Message: "无法读取发布配置：" + err.Error()}
+	}
+	return s.planFromConfig(ctx, cfg, repoRoot, selections)
+}
+
 func TestPlanTargetsValidatesSavedManifest(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -448,6 +456,15 @@ func TestExecutionPlanAllowsIndependentVersionGroups(t *testing.T) {
 	plan := &executionPlan{VersionGroups: []planVersionGroup{{ID: "client"}, {ID: "server"}}}
 	if err := plan.validateVersionScope(true); err != nil {
 		t.Fatalf("independent version groups should be releasable together: %v", err)
+	}
+	plan.Targets = []planTarget{{ID: "client"}, {ID: "server"}}
+	plan.NamespacedTags = true
+	if err := plan.validateVersionScope(true); err != nil {
+		t.Fatal(err)
+	}
+	plan.VersionGroups[1].TagPrefix = "client"
+	if err := plan.validateVersionScope(true); err == nil {
+		t.Fatal("ambiguous tag prefix accepted")
 	}
 }
 

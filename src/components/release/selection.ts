@@ -1,4 +1,4 @@
-import { api } from '@/api/http';
+import { openExternalURL } from '@/tauri/window';
 import { tr } from '@/i18n';
 import type { ReleaseRun, ReleaseTarget, ReleaseVersionGroup, SelectedReleaseTarget } from '@/types';
 import { releaseContentState } from '@/utils/releaseContent';
@@ -7,13 +7,36 @@ import type { PlannedVersion, ProductPlatform, ReleaseContext } from './context'
 // All values belong to this dialog's view model; external data enters through api.
 export function installSelection(ctx: ReleaseContext) {
     ctx.isActive = computed(() => ['starting', 'running', 'degraded', 'stopping'].includes(ctx.props.app.status));
-    ctx.selectedPaths = computed(() => Object.entries(ctx.selected.value).filter(([, value]) => value).map(([path]) => path));
+    ctx.smartSync = computed(() => ctx.releaseIntent.value === 'formal' && ctx.createTag.value && ctx.pushRemote.value && !ctx.localBuildOnly.value);
+    ctx.outsidePaths = computed(() => {
+        const groups = ctx.releaseConfig.value?.versionGroups || [];
+        const chosen = new Set(ctx.selectedVersionGroupIds.value);
+        const outside = new Set<string>();
+        if (!ctx.smartSync.value || groups.length < 2 || !chosen.size || chosen.size === groups.length)
+            return outside;
+        for (const file of ctx.preflight.value?.classifications || []) {
+            if (!file.versionGroups?.some(group => chosen.has(group)))
+                outside.add(file.path);
+        }
+        return outside;
+    });
+    ctx.scopedSelection = computed(() => {
+        if (!ctx.outsidePaths.value.size) return ctx.selected.value;
+        const included = new Map(ctx.manualDecisions.value.filter(d => d.decision === 'include').map(d => [d.path, d.contentFingerprint]));
+        const selected = { ...ctx.selected.value };
+        for (const file of ctx.preflight.value?.classifications || []) {
+            if (ctx.outsidePaths.value.has(file.path) && (!file.contentFingerprint || included.get(file.path) !== file.contentFingerprint))
+                selected[file.path] = false;
+        }
+        return selected;
+    });
+    ctx.selectedPaths = computed(() => Object.entries(ctx.scopedSelection.value).filter(([, value]) => value).map(([path]) => path));
     ctx.orderedChanges = computed(() => {
         const changes = ctx.preflight.value?.changes || [];
         return [...changes.filter(ctx.isAddedFile), ...changes.filter((file) => !ctx.isAddedFile(file))];
     });
     ctx.newFiles = computed(() => ctx.preflight.value?.changes.filter(ctx.isAddedFile) || []);
-    ctx.allFilesSelected = computed(() => !!ctx.preflight.value?.changes.length && ctx.preflight.value.changes.every((file) => ctx.selected.value[file.path]));
+    ctx.allFilesSelected = computed(() => !!ctx.preflight.value?.changes.length && ctx.preflight.value.changes.every((file) => ctx.scopedSelection.value[file.path]));
     ctx.configuredTargets = computed(() => ctx.releaseConfig.value?.targets || []);
     ctx.chosenTargets = computed(() => ctx.gitOnly.value ? [] : ctx.configuredTargets.value
         .filter((target) => ctx.targetChoices.value[target.id]?.selected && ctx.targetAvailable(target))
@@ -79,14 +102,18 @@ export function installSelection(ctx: ReleaseContext) {
         for (const file of group.versionFiles)
             values.push(pf.currentVersions[file.path] || group.currentVersion || '');
         const latestGroupVersion = (pf.latestGroupTags[group.id] || (!namespaced ? pf.latestTag : '') || '').replace(/^.*\/v|^v/, '');
-        const suggestedVersion = namespaced
-            ? (pf.suggestedVersions[group.id] || ctx.nextPatchVersion([...values, latestGroupVersion]))
-            : ctx.suggestReleaseVersion(values.filter(Boolean), pf.latestTag);
+        const suggestedVersion = pf.suggestedVersions[group.id] || (namespaced
+            ? ctx.nextPatchVersion([...values, latestGroupVersion])
+            : ctx.suggestReleaseVersion(values.filter(Boolean), pf.latestTag));
         const target = ctx.versionMode.value === 'auto' ? suggestedVersion : (ctx.versionInputs.value[group.id] || suggestedVersion);
         const prefix = group.tagPrefix || group.id;
+        const fileVersions = group.versionFiles.map(file => pf.currentVersions[file.path])
+            .filter(Boolean).map(value => value.replace(/^v/, ''));
         return {
             versionGroupId: group.id,
             versionGroupName: ctx.versionGroupDisplayName(group),
+            fileVersions: [...new Set(fileVersions)],
+            latestTagVersion: latestGroupVersion,
             currentVersion: latestGroupVersion || values.find((value) => /^(?:v)?\d+\.\d+\.\d+$/.test(value))?.replace(/^v/, '') || tr("未识别"),
             suggestedVersion,
             targetVersion: target,
@@ -135,7 +162,7 @@ export function installSelection(ctx: ReleaseContext) {
         createTag: ctx.createTag.value,
         versions: ctx.plannedVersions.value.map((version) => `${version.versionGroupId}:${version.tagName}`),
     }));
-    ctx.targetSelectionValid = computed(() => !ctx.syncDeliveryMissing.value && (!ctx.selectedDelivery.value || (ctx.createTag.value && ctx.pushRemote.value)) && (ctx.gitOnly.value
+    ctx.targetSelectionValid = computed(() => (!ctx.selectedDelivery.value || (ctx.createTag.value && ctx.pushRemote.value)) && (ctx.gitOnly.value
         || (ctx.selectedTargets.value.length > 0 && ctx.invalidChosenTargetIds.value.length === 0))
         && (ctx.pushRemote.value || !ctx.selectedNeedsRemotePush.value)
         && (ctx.createTag.value || !ctx.automationTargetRequiresTag.value)
@@ -144,16 +171,24 @@ export function installSelection(ctx: ReleaseContext) {
         const pf = ctx.preflight.value;
         if (!pf)
             return 'unknown';
+        // The accepted tree was compared against the selected tags, even
+        // when the local checkout alone couldn't see the incoming commits.
+        if (ctx.smartSync.value && ctx.candidateReady.value && ctx.candidate.value?.sync)
+            return 'new';
         const namespaced = (ctx.releaseConfig.value?.versionGroups.length || 0) > 1;
         const baseTags = ctx.plannedVersions.value.map(version => namespaced && version.versionGroupId !== 'repository'
             ? pf.latestGroupTags[version.versionGroupId] || '' : pf.latestTag || '');
         return releaseContentState(ctx.createTag.value, ctx.selectedPaths.value, pf.changes.map(change => change.path), baseTags, pf.commitsSinceTags);
     });
-    ctx.releaseContentHint = computed(() => ctx.newContentState.value === 'none'
+    ctx.releaseContentHint = computed(() => ctx.smartSync.value && ctx.newContentState.value !== 'new' && !ctx.targetSelectionMissing.value
+        ? tr('本地尚未发现新内容，可预览远端是否有未发布的改动。')
+        : ctx.newContentState.value === 'none'
         ? tr('暂无新内容，无需发布新版本')
         : ctx.newContentState.value === 'unknown' && ctx.preflight.value && !ctx.loading.value
             ? tr('无法确认版本后的改动，请刷新发布检查；旧版后端需先更新') : '');
     ctx.blockingIssues = computed(() => (ctx.preflight.value?.blockingIssues || []).filter(issue => {
+        if (ctx.smartSync.value && issue.code === 'branch_behind')
+            return false;
         if (!ctx.pushRemote.value && (issue.code.startsWith('remote_') || ['fetch_failed', 'branch_behind'].includes(issue.code)))
             return false;
         if (ctx.gitOnly.value && !ctx.createTag.value && ['release_config_invalid', 'version_file_invalid', 'version_file_ignored', 'diagnostics_version_file_untracked'].includes(issue.code))
@@ -163,7 +198,7 @@ export function installSelection(ctx: ReleaseContext) {
     ctx.localChecksPassed = computed(() => !!ctx.preflight.value && !ctx.blockingIssues.value.length
         && (ctx.preflight.value.canRelease || ctx.preflight.value.blockingIssues.length > 0));
     ctx.remoteMissing = computed(() => ctx.pushRemote.value && !!ctx.preflight.value && !ctx.preflight.value.remotes.includes(ctx.remoteName.value));
-    ctx.submitBlockedReason = computed(() => {
+    ctx.previewBlockedReason = computed(() => {
         if (ctx.submissionUncertain.value) return tr('提交结果尚未确认，请先查看发布记录。');
         if (ctx.ignoringFile.value || ctx.pendingIgnoreCount.value > 0) return tr('文件忽略操作尚未完成，请重试或本次跳过。');
         // Current-version packaging uses the isolated local-build API, never release/commit.
@@ -181,24 +216,30 @@ export function installSelection(ctx: ReleaseContext) {
         if (ctx.savingProfile.value) return tr('正在保存设置，请稍候…');
         if (ctx.preflightStale.value) return tr('设置或代码状态已变化，请刷新项目信息。');
         if (ctx.activeRun.value || ctx.publishing.value) return tr('发布任务正在处理中。');
+        if (ctx.createTag.value && !ctx.versionValid.value) return tr('请填写有效的目标版本，例如 2.1.14。');
+        if (ctx.targetSelectionMissing.value) return tr('请选择要发布的平台。');
+        if (ctx.automationBranchMismatch.value) return tr('当前分支与配置的发布分支不一致，请检查发布设置。');
+        if (!ctx.targetSelectionValid.value) return tr('所选平台的执行步骤或上传设置不完整，请检查发布设置。');
+        return '';
+    });
+    ctx.submitBlockedReason = computed(() => {
+        if (ctx.previewBlockedReason.value) return ctx.previewBlockedReason.value;
+        // A missing upload destination blocks the release, not an isolated merge.
+        if (ctx.syncDeliveryMissing.value) return ctx.syncNotice.value;
         if (!ctx.commitMessage.value.trim()) return tr('请填写提交说明。');
         if (ctx.createTag.value) {
-            if (!ctx.versionValid.value) return tr('请填写有效的目标版本，例如 2.1.14。');
             if (ctx.releaseNotesLoading.value) return tr('正在生成更新说明…');
             if (ctx.releaseNotesStale.value && !ctx.releaseNotesDirty.value) return tr('更新说明已过期，请重新生成。');
             if (!ctx.releaseNotes.value.trim()) return tr('请填写或生成更新说明。');
         }
         if (ctx.newContentState.value !== 'new')
             return ctx.releaseContentHint.value || tr('尚未确认可发布的新内容。');
-        if (ctx.syncDeliveryMissing.value) return ctx.syncNotice.value;
-        if (ctx.targetSelectionMissing.value) return tr('请选择要发布的平台。');
-        if (ctx.automationBranchMismatch.value) return tr('当前分支与配置的发布分支不一致，请检查发布设置。');
-        if (!ctx.targetSelectionValid.value) return tr('所选平台的执行步骤或上传设置不完整，请检查发布设置。');
         return '';
     });
     ctx.canSubmit = computed(() => !ctx.submitBlockedReason.value);
     ctx.canPublish = computed(() => ctx.candidateReady.value && ctx.canSubmit.value);
     ctx.canRetryRun = function (run: ReleaseRun | null | undefined) {
+        if (run?.canRetry !== undefined) return run.canRetry;
         return !!run && run.status === 'failed' && !!run.commitSha && run.errorCode !== 'build_changed_tree' && [
             'tagging', 'pushing_branch', 'pushing_tag', 'building_targets', 'publishing_targets',
             'target_check', 'target_build', 'target_package', 'target_publish', 'target_deploy',
@@ -210,7 +251,7 @@ export function installSelection(ctx: ReleaseContext) {
         && ['publishing_targets', 'target_publish', 'target_deploy'].includes(ctx.activeRun.value.stage)));
     ctx.retryUpload = computed(() => !!ctx.activeRun.value?.pushRemote && ctx.activeRun.value.errorCode !== 'build_changed_tree'
         && ['pushing_branch', 'pushing_tag', 'delivery_preflight', 'delivery_publish'].includes(ctx.activeRun.value.stage));
-    ctx.uploadPaused = computed(() => ctx.retryUpload.value && ctx.activeRun.value?.status === 'failed' && !!ctx.activeRun.value.commitSha);
+    ctx.uploadPaused = computed(() => ctx.retryable.value && ctx.retryUpload.value && ctx.activeRun.value?.status === 'failed' && !!ctx.activeRun.value.commitSha);
     ctx.runFailureSummary = computed(() => ctx.activeRun.value?.errorMessage?.split('\n')[0] || '');
     ctx.runFailureDetails = computed(() => ctx.activeRun.value?.errorMessage?.split('\n').slice(1).join('\n').trim() || '');
     ctx.retryButtonLabel = computed(() => ctx.retrying.value ? tr('正在重试…')
@@ -236,7 +277,7 @@ export function installSelection(ctx: ReleaseContext) {
         ctx.openingAutomation.value = true;
         ctx.automationOpenError.value = '';
         try {
-            await api.openURL(ctx.props.app.id, url);
+            await openExternalURL(url);
         }
         catch (reason) {
             ctx.automationOpenError.value = tr('未能打开浏览器：{0}', [ctx.messageOf(reason)]);

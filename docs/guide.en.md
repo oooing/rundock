@@ -62,7 +62,29 @@ Project commands still need their SDKs and dependencies. If no target is availab
 2. **Manage versions**: a separate card shows **current → target**. Choose automatic increments or manually enter `X.Y.Z`. Targets sharing a version appear once; independent groups are edited separately.
 3. **Select files**: review the changes to include, especially new files.
 4. **Review notes**: edit the short draft generated from code changes, or regenerate it.
-5. Review and submit. The app tracks GitHub Actions for the released tags; you can also follow the progress link.
+5. For a tagged release that pushes to a remote, choose **Preview release**. Review the versions, selected files and checks before choosing **Confirm release** to commit and upload. Cloud releases include a link to the GitHub Actions run.
+
+In multi-platform projects, RunDock filters local changes by the selected version groups. Other platforms and unassigned files stay local by default. You can include individual files under **Other changes**. Already committed work cannot be split during upload. Outgoing commits that include unrelated files block the preview.
+
+The preview checks the remote branch, tags and version files. If the remote is ahead, RunDock merges and checks a separate copy, preserving the local branch, index and working files. Refresh the preview if the selection or remote changes. Previewing does not commit, tag, push or deploy.
+
+#### Project source conflicts
+
+Select one platform, keep checks enabled and preview the release. RunDock shows the conflicting files, planned commands and any local test samples. Opening the release dialog and previewing a merge leave the project's `.gitignore` untouched. Choose a persistent ignore group to save that rule.
+
+- Rules combine independent declarations and edits to different fields of a flat object. For some additions to the same condition or string transformation, local AI can choose a proposed combination that retains both edits or decline. Competing values for the same setting stop the preview.
+- Approve the plan to run checks. Temporary copies isolate candidate files. Scripts still run as your user, so verify only trusted projects. If AI is needed, the first use on Windows x64 prompts for about 1.15 GB of runtime and model files. RunDock verifies the files and processes code locally. Dependency and build tools may need network access.
+- The selected platform needs a matching local configuration. Supported projects include a subset of npm projects with a lockfile and Node tests, standard Go projects, and Python projects using unittest. Unrecognized commands, protected files, missing or skipped tests, build failures and changes to candidate sources block approval.
+- Review the results and confirm publication separately. Without a GitHub delivery destination you can verify the merge, then configure delivery and preview again. Passing checks only cover existing tests. Verify the affected product behavior as well.
+
+#### Browser extension conflicts
+
+Select only the browser extension and choose **Preview release**. If prompted, choose **Enable checks and preview again**. Merge verification runs locally even for an online release.
+
+- For extensions with supported local npm tests and a build, RunDock checks the remote release tag, versions and edits on both sides. When those checks qualify the extension for a preview, the temporary copy uses the newer local edits in conflicting regions. A higher version alone is insufficient.
+- RunDock checks for duplicate element IDs even when Git reports a clean merge. It restores the local section order only when both originals have unique IDs, the sections match in full and only whole sections were duplicated.
+- After resolving code conflicts, RunDock runs the tests from the remote release and the current version against the same proposed code, then builds and checks the popup. Tests only cover existing cases. Choose **View merge details** to inspect the files. Publication still requires **Confirm release**.
+- If the conflict is ambiguous or verification fails, publication pauses. Copy the error for a developer or select an unaffected independent platform.
 
 Failed cloud builds show a red **Build failed** badge beside the corresponding project name, with a count for multiple alerts. Click it to see that project's versions, GitHub run numbers, available failed jobs and steps, and log links. Closing the details keeps the badge; **Mark as read** clears only that alert. A failed rerun creates a new alert. Unconfirmed status uses an amber **Build unconfirmed** badge. Tracking continues after the release panel closes, and successful builds stay quiet.
 
@@ -70,7 +92,7 @@ Tracking covers releases from the last seven days and requires the RunDock backe
 
 ![Release tab with targets and independent version management, shown in Chinese](./media/release-panel.webp)
 
-Current versions come from local tags and version files, not a live lookup of the latest public GitHub Release. Turning off tag creation leaves versions unchanged; cloud targets triggered by tags require it to remain enabled.
+Initial versions come from local tags and version files. The preview also checks remote Git records, which may differ from the latest public GitHub Release. Turning off tag creation leaves versions unchanged. Cloud targets triggered by tags require it to remain enabled.
 
 ### Settings: build location and project configuration
 

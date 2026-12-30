@@ -9,35 +9,39 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/launcher-sidecar/internal/projectpath"
 	"github.com/launcher-sidecar/internal/releaseconfig"
 )
 
-func classifyChanges(repo string, changes []FileChange, rules []releaseconfig.FileRule, decisions []ManualDecision) []FileClassification {
-	return classifyChangesWithHashes(repo, changes, rules, decisions, nil)
-}
-
-func classifyChangesWithHashes(repo string, changes []FileChange, rules []releaseconfig.FileRule, decisions []ManualDecision, hashes map[string]string) []FileClassification {
-	decisionByPath := map[string]ManualDecision{}
+// Only apply decisions to a request-owned classification list. Content and
+// rule checks come from the same preflight that supplied the status fingerprint.
+func applyDecisions(items []FileClassification, decisions []ManualDecision) []FileClassification {
+	if len(decisions) == 0 {
+		return items
+	}
+	byPath := make(map[string]ManualDecision, len(decisions))
 	for _, decision := range decisions {
-		path := filepath.ToSlash(decision.Path)
-		if path != "" {
-			decisionByPath[path] = decision
+		byPath[filepath.ToSlash(decision.Path)] = decision
+	}
+	for i, item := range items {
+		if decision, ok := byPath[item.Path]; ok {
+			items[i] = applyManualDecision(item, decision)
 		}
 	}
+	return items
+}
+
+func classifyChangesWithHashes(repo string, changes []FileChange, rules []releaseconfig.FileRule, hashes map[string]string) []FileClassification {
 	out := make([]FileClassification, len(changes))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for worker := 0; worker < 4; worker++ {
+	for range min(4, len(changes)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for index := range jobs {
 				change := changes[index]
-				item := classifyOneWithHash(repo, change, rules, hashes[filepath.ToSlash(change.Path)])
-				if decision, ok := decisionByPath[item.Path]; ok {
-					item = applyManualDecision(item, decision)
-				}
-				out[index] = item
+				out[index] = classifyOneWithHash(repo, change, rules, hashes[filepath.ToSlash(change.Path)])
 			}
 		}()
 	}
@@ -47,10 +51,6 @@ func classifyChangesWithHashes(repo string, changes []FileChange, rules []releas
 	close(jobs)
 	workers.Wait()
 	return out
-}
-
-func classifyOne(repo string, change FileChange, rules []releaseconfig.FileRule) FileClassification {
-	return classifyOneWithHash(repo, change, rules, "")
 }
 
 func classifyOneWithHash(repo string, change FileChange, rules []releaseconfig.FileRule, hash string) FileClassification {
@@ -134,20 +134,16 @@ func classifyOneWithHash(repo string, change FileChange, rules []releaseconfig.F
 	default:
 		applyHeuristic(&item, change)
 	}
-	if item.Category == CategoryRecommend && change.Tracked {
-		item.SelectedDefault = true
-	}
-	if item.Category == CategoryRecommend && !change.Tracked {
-		item.SelectedDefault = true
-	}
-	if item.Category == CategoryLocal || item.Category == CategoryReview || item.Category == CategorySensitive {
-		item.SelectedDefault = false
-	}
+	item.SelectedDefault = item.Category == CategoryRecommend
 	if strings.ContainsAny(change.Status, "D") {
 		item.Reasons = append(item.Reasons, "删除已跟踪文件是版本变更，不会删除本机原文件")
 	}
 	if change.OldPath != "" {
-		item.Reasons = append(item.Reasons, "重命名："+change.OldPath+" → "+change.Path)
+		action := "重命名"
+		if change.isCopy() {
+			action = "复制"
+		}
+		item.Reasons = append(item.Reasons, action+"："+change.OldPath+" → "+change.Path)
 	}
 	return item
 }
@@ -271,7 +267,7 @@ func fileContentFingerprintWithHash(repo string, change FileChange, hash string)
 		return "unreadable:" + change.Path
 	}
 	info, err := os.Lstat(safe)
-	if err != nil || isPathLink(info) || !info.Mode().IsRegular() {
+	if err != nil || projectpath.IsLink(info) || !info.Mode().IsRegular() {
 		return "unsupported:" + change.Path
 	}
 	// Path/link checks remain mandatory even when the bytes were already read
@@ -427,16 +423,6 @@ func appendUniqueSource(values []string, add string) []string {
 		}
 	}
 	return append(values, add)
-}
-
-func defaultSelectedPaths(items []FileClassification) []string {
-	out := []string{}
-	for _, item := range items {
-		if item.SelectedDefault && item.Category != CategorySensitive && item.Category != CategoryLocal {
-			out = append(out, item.Path)
-		}
-	}
-	return out
 }
 
 func unresolvedReview(items []FileClassification, selected map[string]bool, decisions []ManualDecision) []FileClassification {

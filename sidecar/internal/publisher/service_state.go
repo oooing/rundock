@@ -15,14 +15,14 @@ func (s *Service) repositoryBusy(repo string) bool {
 	key := gitPathKey(canonicalRepositoryPath(repo))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.restarting || s.active[key]
+	return s.restarting || s.projectRestarts > 0 || s.active[key]
 }
 
 func (s *Service) reserve(repo string) bool {
 	key := gitPathKey(canonicalRepositoryPath(repo))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.restarting || s.active[key] {
+	if s.restarting || s.projectRestarts > 0 || s.active[key] {
 		return false
 	}
 	unlock, err := delivery.Lock(s.store.ReleaseDataDir(), "repo:"+key)
@@ -42,11 +42,23 @@ func (s *Service) reserve(repo string) bool {
 func (s *Service) BeginRestart() (func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.restarting || len(s.active) != 0 {
+	if s.restarting || s.projectRestarts > 0 || len(s.active) != 0 {
 		return nil, fmt.Errorf("有构建、发布或发布检查正在执行，请等待结束后再重启；未停止任何项目")
 	}
 	s.restarting = true
 	return func() { s.mu.Lock(); s.restarting = false; s.mu.Unlock() }, nil
+}
+
+// Project-level locking is handled by the API. Only the first and last
+// overlapping restart change whether the publisher can reserve a repository.
+func (s *Service) BeginProjectRestart() (func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restarting || len(s.active) > 0 {
+		return nil, fmt.Errorf("有构建、发布或发布检查正在执行，请等待结束后再重启；未停止任何项目")
+	}
+	s.projectRestarts++
+	return func() { s.mu.Lock(); s.projectRestarts--; s.mu.Unlock() }, nil
 }
 
 func (s *Service) release(repo string) {
@@ -89,8 +101,8 @@ func validateSelected(paths []string, changes []FileChange) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	for _, raw := range paths {
-		path := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
-		if path == "." || path == "" || filepath.IsAbs(raw) || strings.HasPrefix(path, "../") || !allowed[path] {
+		path, err := secureCandidateRel(raw)
+		if err != nil || !allowed[path] {
 			return nil, &Error{Code: "invalid_path", Message: "提交文件不在预检列表中：" + raw}
 		}
 		if !seen[path] {
@@ -132,6 +144,14 @@ func requiresExternalActionsConfirmation(values []store.ReleaseTargetSelection) 
 }
 
 func (s *Service) SaveProfile(p *store.ReleaseProfile) error {
+	if err := NormalizeProfile(p); err != nil {
+		return err
+	}
+	return s.store.UpsertReleaseProfile(p)
+}
+
+// NormalizeProfile applies the same defaults and validation to edits and backups.
+func NormalizeProfile(p *store.ReleaseProfile) error {
 	if p.SyncPolicy == "" {
 		p.SyncPolicy = "auto"
 	}
@@ -159,17 +179,31 @@ func (s *Service) SaveProfile(p *store.ReleaseProfile) error {
 	if p.VersionStrategy != StrategyAuto && p.VersionStrategy != StrategyManual && p.VersionStrategy != StrategyNode && p.VersionStrategy != StrategyTauri {
 		return &Error{Code: "invalid_strategy", Message: "不支持的版本策略"}
 	}
-	return s.store.UpsertReleaseProfile(p)
+	return nil
 }
 
 func (s *Service) GetRun(runID string, since int64) (*RunView, error) {
 	run, err := s.store.GetReleaseRun(runID)
-	if err != nil || run == nil {
-		return nil, &Error{Code: "release_not_found", Message: "发布记录不存在"}
-	}
-	logs, err := s.store.ReleaseLogs(runID, since, 500)
 	if err != nil {
 		return nil, err
+	}
+	return s.RunView(run, since)
+}
+
+// RunView uses the exact row already checked by the local-operation gate.
+func (s *Service) RunView(run *store.ReleaseRun, since int64) (*RunView, error) {
+	if run == nil {
+		return nil, &Error{Code: "release_not_found", Message: "发布记录不存在"}
+	}
+	runID := run.ID
+	const pageSize = 500
+	logs, err := s.store.ReleaseLogs(runID, since, pageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	hasMore := len(logs) > pageSize
+	if hasMore {
+		logs = logs[:pageSize]
 	}
 	if logs == nil {
 		logs = []*store.ReleaseLog{}
@@ -184,15 +218,22 @@ func (s *Service) GetRun(runID string, since int64) (*RunView, error) {
 	}
 	plan, _ := parseExecutionPlan(run.ExecutionPlan)
 	// Display and delivery matching follow the saved plan, not edited settings.
-	if plan != nil {
+	if plan != nil && len(targets) > 0 {
+		definitions := make(map[string]*planTarget, len(plan.Targets))
+		for i := range plan.Targets {
+			definition := &plan.Targets[i]
+			definitions[definition.ID] = definition
+		}
 		for _, target := range targets {
-			for _, definition := range plan.Targets {
-				if definition.ID == target.TargetID {
-					target.Name = definition.Name
-					target.VersionGroup = definition.VersionGroup
-					break
-				}
+			if definition := definitions[target.TargetID]; definition != nil {
+				target.Name, target.VersionGroup = definition.Name, definition.VersionGroup
 			}
+		}
+	}
+	var retryBlocked string
+	if retryAllowed(run) {
+		if err := s.retryPrerequisites(run, plan); err != nil {
+			retryBlocked = err.Error()
 		}
 	}
 	confirmationTargets := retryCustomExternalTargets(run, plan, targets)
@@ -201,7 +242,7 @@ func (s *Service) GetRun(runID string, since int64) (*RunView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RunView{Deliveries: deliveries, Run: run, Targets: targets, Artifacts: artifacts, Logs: logs, Automation: automationHandoffView(run, plan),
+	return &RunView{Deliveries: deliveries, Run: run, Targets: targets, Artifacts: artifacts, Logs: logs, HasMoreLogs: hasMore, CanRetry: retryAllowed(run) && retryBlocked == "", RetryBlocked: retryBlocked, Automation: automationHandoffView(run, plan),
 		CloudBuild:                cloudBuild,
 		RetryConfirmationRequired: len(confirmationTargets) > 0, RetryConfirmationTargets: confirmationTargets}, nil
 }

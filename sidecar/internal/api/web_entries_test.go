@@ -171,3 +171,43 @@ func TestLiveDuckyPlayBrowserEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestWebEntriesCheckEveryPageWithBoundedConcurrency(t *testing.T) {
+	c := newWebEntryCache()
+	defer c.close()
+	started := make(chan struct{}, 12)
+	hold := make(chan struct{})
+	defer close(hold)
+	changed := make(chan struct{}, 12)
+	for i := 0; i < 12; i++ {
+		c.inspectOwned(string(rune('a'+i)), "", func() bool {
+			started <- struct{}{}
+			<-hold
+			return false
+		}, func() { changed <- struct{}{} })
+	}
+	for i := 0; i < 4; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("workers did not start")
+		}
+	}
+	select {
+	case <-started:
+		t.Fatal("more than four workers")
+	default:
+	}
+	for i := 0; i < 12; i++ {
+		select {
+		case hold <- struct{}{}:
+		case <-time.After(time.Second):
+			t.Fatal("starved", i)
+		}
+		select {
+		case <-changed:
+		case <-time.After(time.Second):
+			t.Fatal("missing update", i)
+		}
+	}
+}

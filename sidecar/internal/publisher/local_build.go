@@ -95,15 +95,22 @@ func (s *Service) localBuildConfig(ctx context.Context, appID string) (*releasec
 func localBuildPreparation(cfg *releaseconfig.Config) (*LocalBuildPreparation, error) {
 	view := &LocalBuildPreparation{ProjectRoot: cfg.RepoRoot, Targets: []LocalBuildTarget{}, Help: localBuildHelp}
 	versions := map[string]string{}
+	failures := map[string]error{}
 	for _, target := range cfg.Targets {
 		if !strings.EqualFold(strings.TrimSpace(target.Runner.Type), releaseconfig.RunnerLocal) {
 			continue
 		}
 		entry := LocalBuildTarget{ID: target.ID, Name: target.Name, Kind: target.Kind,
 			Check: strings.TrimSpace(target.Steps.Check) != "", Build: strings.TrimSpace(target.Steps.Build) != "", Package: strings.TrimSpace(target.Steps.Package) != ""}
-		version, versionErr := localTargetVersion(cfg.RepoRoot, cfg.VersionGroups, target.VersionGroup)
-		entry.CurrentVersion = version
-		versions[target.VersionGroup] = version
+		var versionErr error
+		if cached, ok := versions[target.VersionGroup]; ok {
+			entry.CurrentVersion = cached
+			versionErr = failures[target.VersionGroup]
+		} else {
+			entry.CurrentVersion, versionErr = localTargetVersion(cfg.RepoRoot, cfg.VersionGroups, target.VersionGroup)
+			versions[target.VersionGroup] = entry.CurrentVersion
+			failures[target.VersionGroup] = versionErr
+		}
 		switch {
 		case cfg.Source != releaseconfig.SourceFile:
 			entry.Reason = "请先保存项目的本地构建配置，识别结果不会自动执行"
@@ -146,7 +153,7 @@ func localTargetVersion(root string, groups []releaseconfig.VersionGroup, groupI
 		if group.ID != groupID {
 			continue
 		}
-		return currentGroupVersion(root, planVersionGroup{ID: group.ID, Name: group.Name, CurrentVersion: group.CurrentVersion, VersionFiles: group.VersionFiles})
+		return currentGroupVersion(root, planVersionGroup(group))
 	}
 	return "", fmt.Errorf("本地目标的版本组不存在")
 }

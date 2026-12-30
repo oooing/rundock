@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/launcher-sidecar/internal/entry"
+	"github.com/launcher-sidecar/internal/importer"
 	"github.com/launcher-sidecar/internal/portoverride"
 	"github.com/launcher-sidecar/internal/probe"
 	"github.com/launcher-sidecar/internal/store"
@@ -22,6 +22,39 @@ type PortRange struct {
 type PortBinding struct {
 	Port          int
 	Network, Host string
+}
+
+// LaunchScope captures only mandatory bindings and the resolved project root.
+// Optional defaults must remain free to fall back to another port.
+type LaunchScope struct {
+	Root     string
+	Bindings []PortBinding
+}
+
+func ScopeOf(a *store.App) LaunchScope {
+	return ScopeWithBindings(a, RequiredBindings(a))
+}
+
+func ScopeWithBindings(a *store.App, bindings []PortBinding) LaunchScope {
+	return LaunchScope{Root: physicalRoot(a.Cwd), Bindings: bindings}
+}
+
+func (c LaunchScope) SameRoot(other LaunchScope) bool {
+	return c.Root != "" && c.Root == other.Root
+}
+
+func (c LaunchScope) Overlaps(other LaunchScope) bool {
+	if c.SameRoot(other) {
+		return true
+	}
+	for _, a := range c.Bindings {
+		for _, b := range other.Bindings {
+			if a.Port == b.Port && a.Network == b.Network && (a.Host == b.Host || a.Host == "0.0.0.0" || b.Host == "0.0.0.0" || a.Host == "::" || b.Host == "::") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type BindFailure struct {
@@ -45,16 +78,21 @@ func BindingExcluded(b PortBinding, ranges []PortRange) bool {
 	return false
 }
 
-var endpointDeclaration = regexp.MustCompile(`(?im)^\s*(?:rem\s+|::\s*|#\s*)rundock:(?:ready|open)\s+(https?://[^\s]+)`)
-
 func RequiredBindings(a *store.App) []PortBinding {
+	text, _ := entry.ReadText(a.EntryScript)
+	d, _ := importer.ParseDirectives(text)
+	return EntryBindings(a, text, d)
+}
+
+func EntryBindings(a *store.App, text string, d importer.Directives) []PortBinding {
 	if a.TemporaryPort != nil {
 		return []PortBinding{{Port: a.TemporaryPort.Port, Network: "tcp4", Host: a.TemporaryPort.Host}}
 	}
 	byPort := map[int][]PortBinding{}
+	ports := map[int]bool{}
 	add := func(link string) {
 		u, err := url.Parse(link)
-		if err != nil {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			return
 		}
 		port, err := strconv.Atoi(u.Port())
@@ -73,6 +111,7 @@ func RequiredBindings(a *store.App) []PortBinding {
 		if ip.To4() == nil {
 			network = "tcp6"
 		}
+		ports[port] = true
 		binding := PortBinding{port, network, host}
 		for _, old := range byPort[port] {
 			if old == binding {
@@ -81,17 +120,25 @@ func RequiredBindings(a *store.App) []PortBinding {
 		}
 		byPort[port] = append(byPort[port], binding)
 	}
-	if raw, err := os.ReadFile(a.EntryScript); err == nil && len(raw) <= 1024*1024 {
-		for _, m := range endpointDeclaration.FindAllStringSubmatch(string(raw), -1) {
-			add(m[1])
+	for _, port := range d.ListenPorts(text) {
+		ports[port] = true
+	}
+	for _, address := range d.Ready {
+		add(address)
+	}
+	if d.OpenURL != "" {
+		add(d.OpenURL)
+	}
+	if a.HealthURL != "" {
+		add(a.HealthURL)
+	}
+	if a.AdapterType == "npm" {
+		if def, err := portoverride.InspectText(a, text); err == nil {
+			add(fmt.Sprintf("http://%s:%d", def.Host, def.Port))
 		}
 	}
-	add(a.HealthURL)
-	if d, err := portoverride.Inspect(a); err == nil {
-		add(fmt.Sprintf("http://%s:%d", d.Host, d.Port))
-	}
 	result := []PortBinding{}
-	for _, port := range RequiredPorts(a) {
+	for port := range ports {
 		bindings := byPort[port]
 		if len(bindings) == 0 {
 			bindings = []PortBinding{{Port: port, Network: "tcp4", Host: "0.0.0.0"}}

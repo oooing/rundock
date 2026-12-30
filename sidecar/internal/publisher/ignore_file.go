@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 type IgnoreFileRequest struct {
@@ -140,7 +142,7 @@ func (s *Service) IgnoreFiles(ctx context.Context, appID string, requests []Igno
 			return nil, invalid
 		}
 		info, err := os.Lstat(abs)
-		if err != nil || !info.Mode().IsRegular() || isPathLink(info) {
+		if err != nil || !info.Mode().IsRegular() || projectpath.IsLink(info) {
 			return nil, invalid
 		}
 		if req.ContentFingerprint == "" || fileContentFingerprint(pf.RepoRoot, FileChange{Path: rel}) != req.ContentFingerprint {
@@ -236,7 +238,7 @@ func (s *Service) IgnoreFiles(ctx context.Context, appID string, requests []Igno
 func readIgnoreEdit(repo, rel string) (*ignoreEdit, error) {
 	edit := &ignoreEdit{rel: rel, target: filepath.Join(repo, filepath.FromSlash(rel)), mode: 0644}
 	if info, err := os.Lstat(edit.target); err == nil {
-		if !info.Mode().IsRegular() || isPathLink(info) || info.Size() > 1024*1024 {
+		if !info.Mode().IsRegular() || projectpath.IsLink(info) || info.Size() > 1024*1024 {
 			return nil, &Error{Code: "ignore_unsafe_file", Message: "忽略清单不是可安全编辑的普通文本文件"}
 		}
 		if _, err := secureProjectPath(repo, rel, false); err != nil {
@@ -264,7 +266,7 @@ func validateIgnoreEdit(repo string, edit *ignoreEdit) error {
 		return err
 	}
 	info, statErr := os.Lstat(edit.target)
-	if statErr == nil && (!info.Mode().IsRegular() || isPathLink(info)) {
+	if statErr == nil && (!info.Mode().IsRegular() || projectpath.IsLink(info)) {
 		return fmt.Errorf("忽略清单已被替换")
 	}
 	if statErr != nil && !os.IsNotExist(statErr) {

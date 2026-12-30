@@ -89,6 +89,15 @@ func TestRoleUpdateMethods(t *testing.T) {
 	if g.Role != RoleFrontend {
 		t.Errorf("manual locked, role should stay frontend, got %q", g.Role)
 	}
+	if saved, err := s.ResetServiceRoleToAuto(svc, RoleBackend); err != nil || saved {
+		t.Fatal("a stale response replaced a manual edit", saved, err)
+	}
+	if saved, err := s.ResetServiceRoleToAuto(g, RoleBackend); err != nil || !saved {
+		t.Fatal("the user could not release a manual lock", saved, err)
+	}
+	if v, err := s.GetService("s1"); err != nil || v.Role != RoleBackend || v.RoleSource != RoleSourceAuto {
+		t.Fatal(v, err)
+	}
 }
 
 func TestResetRuntimeStateClearsFailedStatusAndServiceHealth(t *testing.T) {

@@ -116,11 +116,11 @@ func TestParentRawBlobsAndBuildOutputs(t *testing.T) {
 		t.Fatalf("checked/committed bytes differ: %q %v", blob, err)
 	}
 	writeTestFile(t, filepath.Join(cand.Work, "dist/output.js"), "generated")
-	if err := validateCandidateBytes(cand); err != nil {
+	if err := validateCandidateBytes(context.Background(), cand); err != nil {
 		t.Fatalf("generated output should not alter source: %v", err)
 	}
 	writeTestFile(t, filepath.Join(cand.Work, "tracked.txt"), "modified by check")
-	if err := validateCandidateBytes(cand); err == nil {
+	if err := validateCandidateBytes(context.Background(), cand); err == nil {
 		t.Fatal("candidate mutation accepted")
 	}
 	if raw := readFile(t, filepath.Join(repo, "tracked.txt")); raw != "exact new bytes\n" {

@@ -16,7 +16,7 @@ func (s *Store) ReleaseForCandidate(appID, candidateID string) (*ReleaseRun, err
 		return nil, nil
 	}
 	var id string
-	err := s.db.QueryRow(`SELECT id FROM release_runs WHERE app_id=? AND json_extract(execution_plan_json,'$.candidateId')=? ORDER BY created_at DESC LIMIT 1`, appID, candidateID).Scan(&id)
+	err := s.db.QueryRow(`SELECT id FROM release_runs WHERE app_id=? AND json_extract(execution_plan_json,'$.candidateId')=? ORDER BY created_at DESC,rowid DESC LIMIT 1`, appID, candidateID).Scan(&id)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

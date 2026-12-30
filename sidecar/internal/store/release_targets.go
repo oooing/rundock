@@ -1,6 +1,9 @@
 package store
 
-import "database/sql"
+import (
+	"context"
+	"database/sql"
+)
 
 type ReleaseTargetRun struct {
 	Name         string  `json:"name,omitempty"`
@@ -35,8 +38,14 @@ type ReleaseArtifact struct {
 }
 
 func (s *Store) CreateReleaseTargetRuns(runID string, selections []ReleaseTargetSelection) error {
+	return insertReleaseTargets(s.db, runID, selections)
+}
+
+func insertReleaseTargets(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, runID string, selections []ReleaseTargetSelection) error {
 	for _, selection := range selections {
-		if _, err := s.db.Exec(`INSERT INTO release_target_runs
+		if _, err := db.Exec(`INSERT INTO release_target_runs
 			(release_run_id,target_id,build,package,publish,deploy)
 			VALUES (?,?,?,?,?,?) ON CONFLICT(release_run_id,target_id) DO NOTHING`,
 			runID, selection.TargetID, boolInt(selection.Build), boolInt(selection.Package),
@@ -48,12 +57,12 @@ func (s *Store) CreateReleaseTargetRuns(runID string, selections []ReleaseTarget
 }
 
 func (s *Store) UpdateReleaseTargetRun(runID, targetID, status, stage, errorCode, errorMessage string, started, finished bool) error {
-	_, err := s.db.Exec(`UPDATE release_target_runs SET status=?,stage=?,error_code=?,error_message=?,
+	result, err := s.db.Exec(`UPDATE release_target_runs SET status=?,stage=?,error_code=?,error_message=?,
 		started_at=CASE WHEN ? THEN COALESCE(started_at,datetime('now')) ELSE started_at END,
 		finished_at=CASE WHEN ? THEN datetime('now') WHEN ? IN ('queued','running') THEN NULL ELSE finished_at END
 		WHERE release_run_id=? AND target_id=?`, status, stage, errorCode, errorMessage,
 		started, finished, status, runID, targetID)
-	return err
+	return requireOneRow(result, err)
 }
 
 func (s *Store) ReleaseTargetRuns(runID string) ([]*ReleaseTargetRun, error) {
@@ -99,17 +108,28 @@ func (s *Store) MarkReleaseTargetStepDone(runID, targetID, step string) error {
 	if !ok {
 		return nil
 	}
-	_, err := s.db.Exec(`UPDATE release_target_runs SET `+column+`=1 WHERE release_run_id=? AND target_id=?`, runID, targetID)
-	return err
+	return requireOneRow(s.db.Exec(`UPDATE release_target_runs SET `+column+`=1 WHERE release_run_id=? AND target_id=?`, runID, targetID))
 }
 
-func (s *Store) AddReleaseArtifact(runID, targetID, path string, size int64, sha256 string) error {
-	_, err := s.db.Exec(`INSERT INTO release_artifacts
-		(release_run_id,target_id,path,size_bytes,sha256) VALUES (?,?,?,?,?)
-		ON CONFLICT(release_run_id,target_id,path) DO UPDATE SET
-		size_bytes=excluded.size_bytes,sha256=excluded.sha256,created_at=datetime('now')`,
-		runID, targetID, path, size, sha256)
-	return err
+// A capture represents the complete set for one target. Readers either see
+// its previous checkpoint or the finished scan, including files removed on retry.
+func (s *Store) ReplaceTargetArtifacts(ctx context.Context, runID, targetID string, artifacts []ReleaseArtifact) error {
+	return s.withTx(func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM release_artifacts WHERE release_run_id=? AND target_id=?", runID, targetID); err != nil {
+			return err
+		}
+		insert, err := tx.PrepareContext(ctx, "INSERT INTO release_artifacts(release_run_id,target_id,path,size_bytes,sha256) VALUES (?,?,?,?,?)")
+		if err != nil {
+			return err
+		}
+		defer insert.Close()
+		for _, artifact := range artifacts {
+			if _, err := insert.ExecContext(ctx, runID, targetID, artifact.Path, artifact.SizeBytes, artifact.SHA256); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
 }
 
 func (s *Store) ReleaseArtifacts(runID string) ([]*ReleaseArtifact, error) {

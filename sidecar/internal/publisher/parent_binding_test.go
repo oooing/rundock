@@ -34,9 +34,20 @@ func TestParentAcceptedCandidateMustBindCurrentRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.StatusFingerprint = pf.StatusFingerprint
-			if _, err := svc.ensureReleaseCandidate(context.Background(), "app1", req, req.SelectedPaths, IntentFormal); err == nil {
+			if _, err := svc.ensureReleaseCandidate(context.Background(), "app1", req, req.SelectedPaths, IntentFormal, pf); err == nil {
 				t.Fatalf("accepted old candidate after %s changed; publication guard must invalidate content/plan/config", change)
 			}
 		})
+	}
+}
+
+func TestSelectionPreservesLeadingSpaces(t *testing.T) {
+	changes := []FileChange{{Path: "a.go"}, {Path: " a.go"}}
+	paths, err := validateSelected([]string{" a.go"}, changes)
+	if err != nil || len(paths) != 1 || paths[0] != " a.go" {
+		t.Fatalf("selected a different file: %q %v", paths, err)
+	}
+	if _, err := validateSelected([]string{" a.go"}, changes[:1]); err == nil {
+		t.Fatal("missing path selected its trimmed sibling")
 	}
 }

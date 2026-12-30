@@ -13,7 +13,7 @@ func (s *Server) handleManagedIgnores(w http.ResponseWriter, r *http.Request, ap
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !previewOriginAllowed(r.Header.Get("Origin")) || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+	if !s.trustedOrigin(r) || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		w.Header().Del("Access-Control-Allow-Origin")
 		writeError(w, http.StatusForbidden, "ignore request origin or content type not allowed")
 		return

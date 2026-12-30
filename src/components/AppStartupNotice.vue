@@ -8,6 +8,8 @@ import { serviceHealthReason } from '@/utils/serviceHealth'
 const props = defineProps<{ app: AppView; locked: boolean; issue: StartupIssue | null; checking: boolean }>()
 const emit = defineEmits<{ (event: 'log'): void }>()
 const unhealthyServices = computed(() => (props.app.services || []).filter(service => service.statusScope !== 'auxiliary' && service.health === 'unhealthy'))
+const healthHeading = computed(() => (props.app.services || []).some(service => service.statusScope !== 'auxiliary' && service.health === 'healthy')
+  ? tr('部分服务异常') : tr('服务未就绪，正在自动重试'))
 const runtimeMessage = computed(() => {
   const message = props.app.runtimeCheck?.message || ''
   // Older backends ask for a manual recheck even though monitoring is automatic.
@@ -36,7 +38,7 @@ const description = computed(() => {
     </div>
   </div>
   <div v-else-if="app.status === 'degraded'" class="health-notice" role="status">
-    <div class="health-heading"><UiIcon name="alert-circle" :size="16" /><strong>{{ tr('部分服务异常') }}</strong><button type="button" @click="emit('log')">{{ tr('查看日志') }}<UiIcon name="arrow-right" :size="12" /></button></div>
+    <div class="health-heading"><UiIcon name="alert-circle" :size="16" /><strong>{{ healthHeading }}</strong><button type="button" @click="emit('log')">{{ tr('查看日志') }}<UiIcon name="arrow-right" :size="12" /></button></div>
     <ul v-if="unhealthyServices.length">
       <li v-for="service in unhealthyServices" :key="service.id"><span class="mono">:{{ service.port }}</span> {{ serviceHealthReason(service) }}<small v-if="service.healthProbeUrl">{{ service.healthProbeUrl }}</small></li>
     </ul>

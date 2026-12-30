@@ -243,4 +243,9 @@ func TestAdvisoryDoesNotBypassRequiredProjectValidation(t *testing.T) {
 	if view.Accepted || view.CanFormal || view.Status != CheckFailed {
 		t.Fatalf("required check bypassed: %+v", view)
 	}
+	req := CreateRequest{CandidateID: view.ID, Intent: IntentFormal, StatusFingerprint: pf.StatusFingerprint, SelectedPaths: view.SelectedPaths}
+	_, err = svc.ensureReleaseCandidate(context.Background(), "app1", req, req.SelectedPaths, IntentFormal, pf)
+	if problem, ok := err.(*Error); !ok || problem.Code != "checks_failed" {
+		t.Fatalf("lost failure reason: %v", err)
+	}
 }

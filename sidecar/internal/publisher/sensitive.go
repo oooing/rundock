@@ -1,10 +1,10 @@
 package publisher
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -12,31 +12,20 @@ import (
 	"unicode"
 )
 
-type scanTarget struct {
-	Path    string
-	Content []byte
-}
-
-func scanSensitiveContent(files []scanTarget) ([]SensitiveFinding, error) {
-	findings := []SensitiveFinding{}
-	for _, file := range files {
-		findings = append(findings, scanSensitiveFile(file.Path, file.Content)...)
-	}
-	return findings, nil
-}
-
 func scanSensitiveFile(rel string, content []byte) []SensitiveFinding {
 	if looksBinary(content) {
 		return nil
 	}
-	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
-	// Evidence is derived from the exact source being scanned, never the path alone.
-	content = []byte(strings.Join(lines, "\n"))
+	if bytes.Contains(content, []byte("\r\n")) {
+		content = bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
+	}
+	lines := bytes.Split(content, []byte("\n"))
 	fixtures := inspectTestLiterals(rel, content)
 	out := []SensitiveFinding{}
 	offset := 0
-	for i, line := range lines {
-		for _, finding := range matchSensitiveLine(rel, i+1, line) {
+	for i, raw := range lines {
+		line := string(raw)
+		for _, finding := range matchSensitiveLine(rel, i+1, line, content[offset+len(raw):]) {
 			column := len(line) - len(strings.TrimLeftFunc(line, unicode.IsSpace)) + finding.Column - 1
 			if finding.Kind == "github-token" && fixtures.contains(offset+column, false) {
 				matches := githubToken.FindString(line[column:])
@@ -54,14 +43,14 @@ func scanSensitiveFile(rel string, content []byte) []SensitiveFinding {
 		}
 		out = append(out, SensitiveFinding{
 			Path: rel, Kind: "private-key", Reason: "包含私钥块",
-			Line:     strings.Count(string(content[:location[0]]), "\n") + 1,
+			Line:     bytes.Count(content[:location[0]], []byte("\n")) + 1,
 			Redacted: "-----BEGIN *** PRIVATE KEY-----",
 		})
 	}
 	return out
 }
 
-func matchSensitiveLine(rel string, lineNo int, line string) []SensitiveFinding {
+func matchSensitiveLine(rel string, lineNo int, line string, rest []byte) []SensitiveFinding {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return nil
@@ -89,7 +78,7 @@ func matchSensitiveLine(rel string, lineNo int, line string) []SensitiveFinding 
 		literal, isLiteral := secretAssignmentLiteral(rel, value)
 		if isLiteral && !placeholderValue(literal) && len(literal) >= 12 {
 			kind, reason := "secret-assignment", "疑似真实密钥赋值"
-			if descriptiveExample(literal) || descriptiveTestCredential(rel, literal) || !looksHighConfidenceSecret(literal) {
+			if descriptiveExample(literal) || descriptiveTestCredential(rel, key, literal, rest) || !looksHighConfidenceSecret(literal) {
 				kind, reason = "credential-literal-review", "固定字符串可能是模板或测试数据，未判定为真实密钥；可在手动处理入口复核"
 			}
 			out = append(out, SensitiveFinding{
@@ -271,11 +260,35 @@ func descriptiveExample(value string) bool {
 	return descriptiveCredentialWords(value, false)
 }
 
-func descriptiveTestCredential(rel, value string) bool {
+var (
+	testTemplateValue   = regexp.MustCompile(`^(?:@ByteArray\(\{[a-zA-Z_][a-zA-Z0-9_]*\}\)|fixture(?:-\$\{[a-zA-Z_][a-zA-Z0-9_]*\})+)$`)
+	testRedactionLabel  = regexp.MustCompile(`^[A-Z]+(?:_[A-Z]{2,12}){3,}_[0-9]{1,3}$`)
+	testPasswordExample = regexp.MustCompile(`^(?:New|Old|Test|Fake)-password-[0-9]{1,3}$`)
+)
+
+func descriptiveTestCredential(rel, key, value string, rest []byte) bool {
 	path := strings.ToLower(filepath.ToSlash(rel))
 	base := filepath.Base(path)
 	isTest := strings.HasPrefix(path, "tests/") || strings.Contains(path, "/tests/") || strings.HasPrefix(base, "test_") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.HasSuffix(base, "_test.go")
-	return isTest && descriptiveCredentialWords(value, true)
+	if !isTest {
+		return false
+	}
+	// Keep a review warning for interpolated fixtures and literal labels
+	// used in log redaction tests. Never exempt an entire test directory,
+	// opaque credentials or provider-specific token findings.
+	if testTemplateValue.MatchString(value) || testPasswordExample.MatchString(value) {
+		return true
+	}
+	if strings.HasSuffix(base, ".py") && strings.HasPrefix(key, "secret_") &&
+		len(value) <= 80 && testRedactionLabel.MatchString(value) && strings.Contains("_"+value+"_", "_SECRET_") {
+		// Require evidence of a redaction assertion for this same variable.
+		block := rest[:min(len(rest), 16*1024)]
+		for _, end := range []string{"\n    def ", "\n    async def ", "\ndef ", "\nasync def ", "\nclass "} {
+			block, _, _ = bytes.Cut(block, []byte(end))
+		}
+		return bytes.Contains(block, []byte("self.assertNotIn("+key+","))
+	}
+	return descriptiveCredentialWords(value, true)
 }
 
 func descriptiveCredentialWords(value string, testContext bool) bool {
@@ -365,45 +378,7 @@ func filterSensitiveExceptions(findings []SensitiveFinding, exceptions []Sensiti
 }
 
 func looksBinary(content []byte) bool {
-	n := len(content)
-	if n > 2048 {
-		n = 2048
-	}
-	if n == 0 {
-		return false
-	}
-	for i := 0; i < n; i++ {
-		if content[i] == 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func readScanTargets(root string, paths []string) ([]scanTarget, error) {
-	out := []scanTarget{}
-	for _, rel := range paths {
-		abs, err := secureProjectPath(root, rel, false)
-		if err != nil {
-			return nil, &Error{Code: "invalid_path", Message: "无法安全读取候选文件：" + rel + "：" + err.Error()}
-		}
-		info, err := os.Lstat(abs)
-		if err != nil {
-			return nil, err
-		}
-		if info.IsDir() {
-			continue
-		}
-		if isPathLink(info) {
-			return nil, &Error{Code: "symlink_unsupported", Message: "候选版本不支持符号链接：" + rel}
-		}
-		raw, err := os.ReadFile(abs)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, scanTarget{Path: filepath.ToSlash(rel), Content: raw})
-	}
-	return out, nil
+	return bytes.IndexByte(content[:min(len(content), 2048)], 0) >= 0
 }
 
 var (

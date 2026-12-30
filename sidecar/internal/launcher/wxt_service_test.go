@@ -38,7 +38,7 @@ func TestWXTDiscoveryTransitionsToRunningAndMonitorsFailures(t *testing.T) {
 		t.Fatalf("WXT log not parsed: %v", urls)
 	}
 	// No log or port hints: process ownership + the actual WXT endpoint suffice.
-	l.discoverServices(rt.AppID, rt, nil, nil, nil, nil, map[int]int{}, nil, 1, nil)
+	l.discoverServices(rt.AppID, rt, nil, nil, nil, nil, nil, 1, nil)
 	if !l.Store.HasService(rt.RunID, port) {
 		t.Fatal("WXT service with no homepage was rejected")
 	}
@@ -96,7 +96,7 @@ func TestWXTEndpointWithoutProcessOwnershipIsNotDiscovered(t *testing.T) {
 	port := server.Listener.Addr().(*net.TCPAddr).Port
 	l, rt := healthTestLauncher(t)
 	rt.RootPID = 999999
-	l.discoverServices(rt.AppID, rt, nil, nil, nil, map[int]bool{port: true}, map[int]int{}, nil, 1, nil)
+	l.discoverServices(rt.AppID, rt, nil, nil, nil, map[int]bool{port: true}, nil, 1, nil)
 	if l.Store.HasService(rt.RunID, port) {
 		t.Fatal("another project's WXT endpoint was incorrectly adopted")
 	}

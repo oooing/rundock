@@ -82,14 +82,14 @@ func (s *Store) GetReleaseProfile(appID string) (*ReleaseProfile, error) {
 	return p, err
 }
 
-func (s *Store) UpsertReleaseProfile(p *ReleaseProfile) error {
+func (s configQueries) UpsertReleaseProfile(p *ReleaseProfile) error {
 	if p.BuildMode == "" {
 		p.BuildMode = "github"
 	}
 	if p.SyncPolicy == "" {
 		p.SyncPolicy = "auto"
 	}
-	_, err := s.db.Exec(`INSERT INTO release_profiles (app_id,remote_name,version_strategy,pre_release_command,create_tag,version_mode,build_mode,sync_policy,updated_at)
+	_, err := s.conn.Exec(`INSERT INTO release_profiles (app_id,remote_name,version_strategy,pre_release_command,create_tag,version_mode,build_mode,sync_policy,updated_at)
 		VALUES (?,?,?,?,?,?,?,?,datetime('now'))
 		ON CONFLICT(app_id) DO UPDATE SET remote_name=excluded.remote_name,
 		version_strategy=excluded.version_strategy,pre_release_command=excluded.pre_release_command,
@@ -98,8 +98,8 @@ func (s *Store) UpsertReleaseProfile(p *ReleaseProfile) error {
 	return err
 }
 
-func (s *Store) ListReleaseProfiles() ([]*ReleaseProfile, error) {
-	rows, err := s.db.Query(`SELECT app_id,remote_name,version_strategy,pre_release_command,create_tag,version_mode,build_mode,sync_policy,updated_at
+func (s configQueries) ListReleaseProfiles() ([]*ReleaseProfile, error) {
+	rows, err := s.conn.Query(`SELECT app_id,remote_name,version_strategy,pre_release_command,create_tag,version_mode,build_mode,sync_policy,updated_at
 		FROM release_profiles ORDER BY app_id`)
 	if err != nil {
 		return nil, err
@@ -127,12 +127,18 @@ func (s *Store) CreateReleaseRun(run *ReleaseRun) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO release_runs
+	// Runs and all target checkpoints must appear together before any worker starts.
+	return s.withTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO release_runs
 		(id,app_id,repo_root,branch,remote_name,target_version,tag_name,create_tag,selected_targets_json,execution_plan_json,status,stage,commit_sha,status_fingerprint,error_code,error_message)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, run.ID, run.AppID, run.RepoRoot, run.Branch, run.RemoteName,
-		run.TargetVersion, run.TagName, boolInt(run.CreateTag), string(selectedJSON), normalizedJSON(run.ExecutionPlan), run.Status, run.Stage, run.CommitSHA, run.StatusFingerprint,
-		run.ErrorCode, run.ErrorMessage)
-	return err
+			run.TargetVersion, run.TagName, boolInt(run.CreateTag), string(selectedJSON), normalizedJSON(run.ExecutionPlan), run.Status, run.Stage, run.CommitSHA, run.StatusFingerprint,
+			run.ErrorCode, run.ErrorMessage)
+		if err != nil {
+			return err
+		}
+		return insertReleaseTargets(tx, run.ID, run.SelectedTargets)
+	})
 }
 
 func (s *Store) UpdateReleaseRun(id, status, stage, commitSHA, errorCode, errorMessage string, finished bool) error {
@@ -140,11 +146,51 @@ func (s *Store) UpdateReleaseRun(id, status, stage, commitSHA, errorCode, errorM
 	if finished {
 		finishedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	_, err := s.db.Exec(`UPDATE release_runs SET status=?,stage=?,
+	result, err := s.db.Exec(`UPDATE release_runs SET status=?,stage=?,
 		commit_sha=CASE WHEN ?='' THEN commit_sha ELSE ? END,error_code=?,error_message=?,
 		finished_at=CASE WHEN ? IS NOT NULL THEN ? WHEN ? IN ('queued','running') THEN NULL ELSE finished_at END WHERE id=?`,
 		status, stage, commitSHA, commitSHA, errorCode, errorMessage, finishedAt, finishedAt, status, id)
-	return err
+	return requireOneRow(result, err)
+}
+
+// The terminal response and its last message must become visible together.
+// A poller seeing "succeeded" is allowed to stop fetching immediately.
+func (s *Store) CompleteRelease(id, commitSHA, message string) error {
+	return s.withTx(func(tx *sql.Tx) error {
+		result, err := tx.Exec(`UPDATE release_runs SET status='succeeded',stage='completed',commit_sha=?,error_code='',error_message='',finished_at=?
+        WHERE id=? AND status='running'`, commitSHA, time.Now().UTC().Format(time.RFC3339), id)
+		if err = requireOneRow(result, err); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO release_logs(release_run_id,stream,text) VALUES (?,'event',?)`, id, message)
+		return err
+	})
+}
+
+// StopLocalBuild commits the parent's terminal state, its unfinished targets
+// and the final log together. Completed targets retain their saved outputs.
+func (s *Store) StopLocalBuild(run *ReleaseRun, stage, code, message string) error {
+	status, stream, targetStage, targetMessage := "failed", "error", stage, message
+	switch code {
+	case "local_build_cancelled":
+		status, stream = "cancelled", "info"
+	case "local_build_interrupted":
+		targetStage, targetMessage = "interrupted", "构建进程已结束，请重新开始"
+	}
+	return s.withTx(func(tx *sql.Tx) error {
+		result, err := tx.Exec(`UPDATE release_runs SET status=?,stage=?,
+			commit_sha=CASE WHEN ?='' THEN commit_sha ELSE ? END,error_code=?,error_message=?,finished_at=?
+			WHERE id=? AND status IN ('queued','running')`, status, stage, run.CommitSHA, run.CommitSHA, code, message, time.Now().UTC().Format(time.RFC3339), run.ID)
+		if err = requireOneRow(result, err); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`UPDATE release_target_runs SET status=?,stage=?,error_code=?,error_message=?,finished_at=datetime('now')
+			WHERE release_run_id=? AND status!='succeeded'`, status, targetStage, code, targetMessage, run.ID); err != nil {
+			return err
+		}
+		_, err = tx.Exec("INSERT INTO release_logs(release_run_id,stream,text) VALUES (?,?,?)", run.ID, stream, message)
+		return err
+	})
 }
 
 func (s *Store) GetReleaseRun(id string) (*ReleaseRun, error) {
@@ -160,7 +206,7 @@ func (s *Store) ListReleaseRuns(appID string, limit int) ([]*ReleaseRun, error) 
 	rows, err := s.db.Query(`SELECT id,app_id,repo_root,branch,remote_name,target_version,tag_name,create_tag,selected_targets_json,execution_plan_json,
 		status,stage,commit_sha,status_fingerprint,error_code,error_message,created_at,finished_at
 		FROM release_runs WHERE app_id=? AND COALESCE(json_extract(execution_plan_json,'$.intent'),'')<>'build-only'
-		ORDER BY created_at DESC,id DESC LIMIT ?`, appID, limit)
+		ORDER BY created_at DESC,rowid DESC LIMIT ?`, appID, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -43,7 +43,8 @@ func TestStopBatchWaitingForConfirmation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	l.startProcess = func(ctx context.Context, command *proc.PreparedCommand, onLine func(string)) (*proc.Handle, error) {
+	l.startProcess = func(ctx context.Context, command *proc.PreparedCommand, onLines func([]string)) (*proc.Handle, error) {
+		onLine := func(line string) { onLines([]string{line}) }
 		return proc.Start(ctx, command, onLine, onLine)
 	}
 	if err := l.Start(context.Background(), "app"); err != nil {

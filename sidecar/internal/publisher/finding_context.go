@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 type FindingSourceLine struct {
@@ -50,7 +52,7 @@ func (s *Service) FindingContext(appID, candidateID, fingerprint string, expande
 		return invalid()
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || isPathLink(info) {
+	if err != nil || !info.Mode().IsRegular() || projectpath.IsLink(info) {
 		return invalid()
 	}
 	const maxSource = 8 * 1024 * 1024

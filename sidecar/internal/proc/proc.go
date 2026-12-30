@@ -33,6 +33,12 @@ type PreparedCommand struct {
 	Env  map[string]string // 注入的环境变量（与父进程环境合并）
 }
 
+type terminalSession interface {
+	wait() (int, error)
+	sendCtrlC() error
+	close() error
+}
+
 // Handle 代表一个被托管的进程句柄。
 type Handle struct {
 	closeOnce       sync.Once
@@ -45,7 +51,7 @@ type Handle struct {
 	identityCreated string
 	OnRootExit      func(int, bool) // set before Wait; bool means owned children remain
 	cancel          context.CancelFunc
-	pty             interface{} // Windows ConPTY 会话（*conPTYSession），非 Windows 或普通模式为 nil
+	pty             terminalSession // Windows ConPTY 会话（*conPTYSession），非 Windows 或普通模式为 nil
 	cleanupEnv      func()
 }
 
@@ -66,7 +72,9 @@ func (h *Handle) Close() error {
 			h.closeErr = h.jobCloser()
 		}
 		if h.pty != nil {
-			closeConPTY(h.pty)
+			if err := h.pty.close(); h.closeErr == nil {
+				h.closeErr = err
+			}
 		}
 		if h.cleanupEnv != nil {
 			h.cleanupEnv()
@@ -127,7 +135,7 @@ func (h *Handle) Wait() (int, error) {
 	var err error
 	if h.pty != nil {
 		// ConPTY 模式
-		code, err = waitConPTY(h.pty)
+		code, err = h.pty.wait()
 	} else {
 		err = h.cmd.Wait()
 		code = -1
@@ -142,6 +150,10 @@ func (h *Handle) Wait() (int, error) {
 		if queryErr != nil {
 			return -1, fmt.Errorf("无法确认后台进程状态: %w", queryErr)
 		}
+	}
+	if h.pty != nil && !active {
+		// Finish the terminal reader before reporting a completed command.
+		_ = h.pty.close()
 	}
 	if h.OnRootExit != nil {
 		h.OnRootExit(code, active)
@@ -174,7 +186,7 @@ func (h *Handle) Members() (members map[int]uint64, supported bool, err error) {
 func (h *Handle) GracefulStop() error {
 	if h.pty != nil {
 		// ConPTY 模式：向 pty 输入写 Ctrl+C，等价于用户按 Ctrl+C
-		return gracefulStopConPTY(h.pty)
+		return h.pty.sendCtrlC()
 	}
 	return sendCtrlBreak(h)
 }

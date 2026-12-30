@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 // The supported Windows desktop supplies no-delete-sharing directory handles.
@@ -61,7 +63,7 @@ func (l *localArtifactDirectoryLease) holdTree(ctx context.Context, root string)
 			return errors.New("本地产物目录条目过多，未登记产物")
 		}
 		info, err := os.Lstat(path)
-		if err != nil || isPathLink(info) || (!info.IsDir() && !info.Mode().IsRegular()) {
+		if err != nil || projectpath.IsLink(info) || (!info.IsDir() && !info.Mode().IsRegular()) {
 			return errors.New("本地产物目录不能包含链接或非普通文件")
 		}
 		if info.IsDir() {

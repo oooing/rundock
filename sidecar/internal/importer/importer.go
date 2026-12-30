@@ -9,13 +9,17 @@
 package importer
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/launcher-sidecar/internal/accesslink"
 	"github.com/launcher-sidecar/internal/adapter"
+	"github.com/launcher-sidecar/internal/entry"
 	"github.com/launcher-sidecar/internal/security"
 )
 
@@ -58,15 +62,19 @@ func Import(scriptPath string, registry *adapter.Registry) (*Candidate, error) {
 	if info.IsDir() {
 		return nil, fmt.Errorf("路径是目录，请拖入脚本文件: %s", abs)
 	}
-	if !info.Mode().IsRegular() || info.Size() > 1024*1024 {
+	if !info.Mode().IsRegular() || info.Size() > entry.MaxSize {
 		return nil, fmt.Errorf("启动文件无法读取或超过 1 MB，请选择另一个启动文件")
 	}
-	if !supportedScript(abs) && strings.ToLower(filepath.Base(abs)) != "package.json" {
+	if !entry.IsScript(abs) && strings.ToLower(filepath.Base(abs)) != "package.json" {
 		return nil, fmt.Errorf("请选择 .bat、.cmd、.ps1 启动脚本，或项目文件夹")
 	}
 
 	// 1. 推断项目根与工作目录
-	root, markers := detectProjectRoot(abs)
+	scriptText, err := entry.ReadText(abs)
+	if err != nil {
+		return nil, fmt.Errorf("读取启动文件失败: %w", err)
+	}
+	root, markers := detectProjectRoot(abs, scriptText)
 	cwd := root
 	if cwd == "" {
 		cwd = filepath.Dir(abs)
@@ -86,7 +94,7 @@ func Import(scriptPath string, registry *adapter.Registry) (*Candidate, error) {
 	case ".ps1":
 		chosen = adapter.PS1Adapter{}
 	default:
-		runner, script, e := packageStartup(abs)
+		runner, script, e := packageStartup(abs, scriptText)
 		if e != nil || script == "" {
 			return nil, fmt.Errorf("没有找到可用的 dev、start 或 serve 启动命令")
 		}
@@ -103,20 +111,13 @@ func Import(scriptPath string, registry *adapter.Registry) (*Candidate, error) {
 	adapterType := chosen.Type()
 
 	// 3. 静态提取 name / env / 端口
-	name := inferName(abs, root)
-	env := scanEnvFromScript(abs)
-	portHints := scanPortHints(abs)
+	name := inferName(abs, root, scriptText)
+	env := scanEnvFromScript(scriptText)
+	portHints := ListenPortsIn(scriptText)
 
 	// 4. 哈希 + 风险扫描
-	hash, _ := security.HashFile(abs)
-	scriptText := readTextBestEffort(abs)
+	hash := security.HashText(scriptText)
 	findings := security.Scan(scriptText)
-	if envContainsDanger(findings) {
-		findings = append(findings, security.Finding{
-			Level: security.RiskWarn, Rule: "dangerous_env",
-			Message: "脚本注入了可能危险的环境变量，请人工核对", Snippet: "",
-		})
-	}
 	needsConfirm := security.HasBlocking(findings) || hash == ""
 
 	// prepare 命令
@@ -150,7 +151,7 @@ func Import(scriptPath string, registry *adapter.Registry) (*Candidate, error) {
 // detectProjectRoot 从脚本向上扫描标志文件，找到项目根。
 // 标志文件清单参考报告：package.json / docker-compose.yml / 锁文件 / 框架配置 / .env。
 // 返回根目录与命中的标志文件名（用于 UI 说明推断依据）。找不到返回空。
-func detectProjectRoot(scriptAbs string) (string, []string) {
+func detectProjectRoot(scriptAbs, text string) (string, []string) {
 	start := filepath.Dir(scriptAbs)
 	markers := []string{
 		"package.json", "docker-compose.yml", "docker-compose.yaml",
@@ -164,7 +165,7 @@ func detectProjectRoot(scriptAbs string) (string, []string) {
 	// A wrapper that explicitly launches a nested Node file belongs to that
 	// bundle, not an enclosing repository that happens to contain package.json.
 	boundary := ""
-	if target := EntryLaunchTarget(scriptAbs); target != "" {
+	if target := EntryLaunchTargetIn(scriptAbs, text); target != "" {
 		rel, err := filepath.Rel(start, target)
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
 			dir, boundary = filepath.Dir(target), start
@@ -203,10 +204,14 @@ func detectProjectRoot(scriptAbs string) (string, []string) {
 }
 
 // inferName 推断应用名。优先级：package.json name -> 目录名 -> 脚本名去后缀。
-func inferName(scriptAbs, root string) string {
+func inferName(scriptAbs, root, text string) string {
 	if root != "" {
-		if name := tryReadPackageName(root); name != "" {
-			return name
+		if !strings.EqualFold(filepath.Base(scriptAbs), "package.json") {
+			text, _ = entry.ReadText(filepath.Join(root, "package.json"))
+		}
+		var pkg struct{ Name string }
+		if json.Unmarshal([]byte(text), &pkg) == nil && strings.TrimSpace(pkg.Name) != "" {
+			return strings.TrimSpace(pkg.Name)
 		}
 		// 用项目根目录名
 		if base := filepath.Base(root); base != "" && base != "." && base != "/" {
@@ -217,46 +222,10 @@ func inferName(scriptAbs, root string) string {
 	return strings.TrimSuffix(base, filepath.Ext(base))
 }
 
-// tryReadPackageName 读取 package.json 的 name 字段。
-func tryReadPackageName(root string) string {
-	data, err := os.ReadFile(filepath.Join(root, "package.json"))
-	if err != nil {
-		return ""
-	}
-	// 轻量提取，避免引整 json 包（adapter 已引；这里复用更简单的方式）
-	s := string(data)
-	// 粗匹配 "name": "xxx"
-	idx := strings.Index(s, "\"name\"")
-	if idx < 0 {
-		return ""
-	}
-	rest := s[idx:]
-	ci := strings.Index(rest, ":")
-	if ci < 0 {
-		return ""
-	}
-	rest = rest[ci+1:]
-	q1 := strings.Index(rest, "\"")
-	if q1 < 0 {
-		return ""
-	}
-	rest = rest[q1+1:]
-	q2 := strings.Index(rest, "\"")
-	if q2 < 0 {
-		return ""
-	}
-	name := strings.TrimSpace(rest[:q2])
-	if name == "" {
-		return ""
-	}
-	return name
-}
-
 // scanEnvFromScript 从脚本里抽取 set VAR=... / $env:VAR=... 候选环境变量。
 // 仅作候选提示，最终以用户确认为准。敏感词（含 path/key/secret/token）默认不自动带入。
-func scanEnvFromScript(scriptAbs string) map[string]string {
+func scanEnvFromScript(text string) map[string]string {
 	out := map[string]string{}
-	text := readTextBestEffort(scriptAbs)
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		// cmd: set NAME=VALUE
@@ -274,38 +243,36 @@ func scanEnvFromScript(scriptAbs string) map[string]string {
 	return out
 }
 
-// DeclaredListenPorts excludes arbitrary URLs (for example HTTP proxies and
-// shared databases): references to dependencies are not project listen ports.
+var portRe = regexp.MustCompile(`(?im)(?:^|[\s"';(:])(?:(?:port|server_port|app_port)\s*[=:]\s*|-{1,2}p(?:ort)?(?:\s+|=))(\d{1,5})\b`)
+
+// DeclaredListenPorts excludes outbound links, such as proxies and databases.
 func DeclaredListenPorts(scriptAbs string) []int {
-	seen := map[int]bool{}
-	text := readTextBestEffort(scriptAbs)
-	// set PORT=1234 / PORT:1234 / -p 1234 / --port 1234
-	portRe := regexpMustCompile(`(?i)\b(?:port|server_port|app_port)\s*[=:]\s*(\d{2,5})|[-]{1,2}p(?:ort)?\s+(\d{2,5})`)
-	for _, m := range portRe.FindAllStringSubmatch(text, -1) {
-		pStr := m[1]
-		if pStr == "" {
-			pStr = m[2]
-		}
-		if p := atoiSafe(pStr); p > 0 && p < 65536 {
-			seen[p] = true
-		}
-	}
-	declarationRe := regexpMustCompile(`(?im)^\s*(?:rem\s+|::\s*|#\s*)rundock:(?:ready|open)\s+https?://(?:localhost|127\.0\.0\.1|\[::1\]):(\d{2,5})`)
-	for _, m := range declarationRe.FindAllStringSubmatch(text, -1) {
-		if p := atoiSafe(m[1]); p > 0 && p < 65536 {
-			seen[p] = true
-		}
-	}
-	out := make([]int, 0, len(seen))
-	for p := range seen {
-		out = append(out, p)
-	}
-	return out
+	text, _ := entry.ReadText(scriptAbs)
+	return ListenPortsIn(text)
 }
 
-func scanPortHints(scriptAbs string) []int {
-	// 仅保留显式监听声明作为候选；实际服务仍由运行时发现。
-	return DeclaredListenPorts(scriptAbs)
+func ListenPortsIn(text string) []int {
+	d, _ := ParseDirectives(text)
+	return d.ListenPorts(text)
+}
+
+func (d Directives) ListenPorts(text string) []int {
+	seen := map[int]bool{}
+	ports := []int{}
+	add := func(port int) {
+		if port > 0 && port <= 65535 && !seen[port] {
+			seen[port] = true
+			ports = append(ports, port)
+		}
+	}
+	for _, m := range portRe.FindAllStringSubmatch(text, -1) {
+		port, _ := strconv.Atoi(m[1])
+		add(port)
+	}
+	for _, port := range d.Ports {
+		add(port)
+	}
+	return ports
 }
 
 // ----- 小工具 -----
@@ -313,14 +280,6 @@ func scanPortHints(scriptAbs string) []int {
 func fileExists(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir()
-}
-
-func readTextBestEffort(p string) string {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }
 
 func dedupStrings(in []string) []string {
@@ -344,5 +303,3 @@ func looksSensitive(k string) bool {
 	}
 	return false
 }
-
-func envContainsDanger(_ []security.Finding) bool { return false } // 预留扩展

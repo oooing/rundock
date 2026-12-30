@@ -35,7 +35,7 @@ export function useAppStartup(app: ComputedRef<AppView>) {
     if (app.value.runtimeCheck?.state === 'reserved') return tr('系统保留端口')
     if (app.value.restarting) return tr('重启中')
     const labels: Record<string, string> = {
-      starting: tr('启动中'), running: tr('运行中'), degraded: tr('降级'), stopping: tr('停止中'),
+      starting: tr('启动中'), running: tr('运行中'), degraded: tr('服务异常'), stopping: tr('停止中'),
       stopped: tr('已停止'), failed: tr('失败'), checking: tr('正在检查'), unknown: tr('状态待确认'),
     }
     return labels[app.value.status] || app.value.status
@@ -59,7 +59,7 @@ export function useAppStartup(app: ComputedRef<AppView>) {
       if (!disposed && request === issueRequest) checkingIssue.value = false
     }
   }
-  watch(() => [app.value.id, app.value.status, app.value.runId], checkStartupIssue, { immediate: true })
+  watch([() => app.value.id, () => app.value.status, () => app.value.runId, () => app.value.lastStartedAt], checkStartupIssue, { immediate: true })
   watch(() => app.value.id, () => {
     resolvingPorts.value = false
   })

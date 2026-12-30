@@ -51,9 +51,8 @@ export function setLocale(value: unknown): void {
 }
 
 export function translate(language: Locale, key: string, values: readonly unknown[] = []): string {
-  const edited = Object.prototype.hasOwnProperty.call(productCopy, key) ? productCopy[key] : undefined
-  const message = edited ? edited[language === 'en' ? 1 : 0]
-    : language === 'en' && Object.prototype.hasOwnProperty.call(messages, key) ? messages[key] : key
+  const dictionary = language === 'en' ? messages : productCopy
+  const message = Object.prototype.hasOwnProperty.call(dictionary, key) ? dictionary[key] : key
   // One pass: user-provided values are neither translated nor interpreted as placeholders.
   return message.replace(/\{(\d+)\}/g, (placeholder, index: string) => {
     const i = Number(index)

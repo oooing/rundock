@@ -62,3 +62,37 @@ func TestWaitForStartTurnCancelsWhileBusy(t *testing.T) {
 		t.Fatal("start wait did not honor the request deadline")
 	}
 }
+
+func TestIndependentOperationsShareOnlyTheShutdownBarrier(t *testing.T) {
+	server := restartTestServer(t)
+	begin := func(id string) bool {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/apps/"+id+"/stop", nil)
+		return server.beginOperation(w, r, id, false)
+	}
+	if !begin("first") || !begin("second") {
+		t.Fatal("unrelated projects serialized")
+	}
+	defer server.endOperation("second")
+	if begin("first") {
+		t.Fatal("duplicate allowed")
+	}
+	if server.startupMu.TryLock() {
+		t.Fatal("exclusive update raced a running operation")
+	}
+	root := t.TempDir()
+	if !server.operations.claim(&store.App{ID: "first", Cwd: root, HealthURL: "http://127.0.0.1:3011/"}) {
+		t.Fatal("first reservation")
+	}
+	if server.operations.claim(&store.App{ID: "second", Cwd: root}) {
+		t.Fatal("duplicate directory")
+	}
+	other := &store.App{ID: "second", Cwd: t.TempDir(), HealthURL: "http://127.0.0.1:3011/"}
+	if server.operations.claim(other) {
+		t.Fatal("same binding")
+	}
+	server.endOperation("first")
+	if !server.operations.claim(other) {
+		t.Fatal("released binding remains occupied")
+	}
+}

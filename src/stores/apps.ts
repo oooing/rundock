@@ -12,7 +12,7 @@ import type {
   ImportCandidate,
   PendingOp,
   ScriptConfirmationResponse,
-  WSMessage,
+  ServiceRole,
 } from '@/types'
 
 /**
@@ -32,30 +32,77 @@ export const useAppsStore = defineStore('apps', () => {
   const error = ref('')
   const operationBusy = ref<Record<string, boolean>>({})
 
-  function assertNotRecovering(id: string) {
-    const app = apps.value.find(app => app.id === id)
+  const findApp = (id: string) => apps.value.find(app => app.id === id)
+  function claimOperation(id: string) {
+    const app = findApp(id)
     if (app && projectRecovery(app)?.pending) throw new Error(tr('项目正在自动恢复，请等待结果后再操作'))
+    if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
+    operationBusy.value[id] = true
+    return app
   }
 
   async function refreshRecovering() {
     // The journal may change without a process event (e.g. readiness timeout).
     // Keep the previous lock on network errors; elapsed time is not a result.
-    await Promise.allSettled(apps.value.filter(app => projectRecovery(app)).map(app => refreshRuntime(app.id)))
+    const pending = apps.value.filter(app => projectRecovery(app)?.pending)
+    if (pending.length > 1) await load(true)
+    else if (pending.length) await refreshRuntime(pending[0].id).catch(() => {})
   }
 
-  // 实时日志缓冲（按 appId），日志抽屉订阅
-  const liveLogs = ref<Record<string, import('@/types').LogEntry[]>>({})
-
-  async function load() {
-    loading.value = true
-    error.value = ''
-    try {
-      apps.value = await api.listApps()
-    } catch (e: any) {
-      error.value = e?.message || String(e)
-    } finally {
-      loading.value = false
+  // A reconnect uses a single list request. A card changed while that
+  // request was in flight keeps its newer local/HTTP state and list position.
+  let listRequest: Promise<void> | undefined
+  let listDirty = false
+  function load(background = false): Promise<void> {
+    if (listRequest) {
+      listDirty = true
+      return listRequest
     }
+    if (!background) {
+      loading.value = true
+      error.value = ''
+    }
+    listRequest = (async () => {
+      try {
+        do {
+          listDirty = false
+          const before = new Map(apps.value.map(app => [app.id, app]))
+          let rows: AppView[]
+          try {
+            rows = await api.listApps()
+          } catch (err) {
+            if (listDirty) continue
+            throw err
+          }
+          if (listDirty) continue
+          error.value = ''
+          const changed = apps.value.length !== before.size || apps.value.some(app => before.get(app.id) !== app)
+          const busy = (app: AppView) => operationBusy.value[app.id] || refreshes.has(app.id)
+          if (!changed && !apps.value.some(busy)) {
+            apps.value = rows
+          } else {
+            const updated = new Map(rows.map(app => [app.id, app]))
+            const current = new Set(apps.value.map(app => app.id))
+            // Preserve local deletes, inserts, reorders and in-flight edits.
+            const merged = apps.value.flatMap(app => {
+              if (app !== before.get(app.id) || busy(app)) return [app]
+              const row = updated.get(app.id)
+              return row ? [row] : []
+            })
+            for (const row of rows) {
+              if (!before.has(row.id) && !current.has(row.id)) merged.push(row)
+            }
+            apps.value = merged
+          }
+        } while (listDirty)
+      } catch (e: any) {
+        if (!background) error.value = e?.message || String(e)
+      } finally {
+        loading.value = false
+        listRequest = undefined
+      }
+    })()
+    return listRequest
   }
 
   /** 只读导入：返回候选配置（不创建 App） */
@@ -83,86 +130,60 @@ export const useAppsStore = defineStore('apps', () => {
       sortOrder: apps.value.reduce((min, a) => Math.min(min, a.sortOrder), 0) - 1,
     }
     const created = await api.createApp(body)
-    apps.value.unshift(created)
+    if (!apps.value.some(app => app.id === created.id)) apps.value.unshift(created)
     return created
   }
 
-  /**
-   * 启动一个 app。可能返回 confirmation（脚本风险变化需确认）。
-   * 调用方（App.vue）在 confirmation 时记下 pending op + 候选，由 ConfirmCard 二次确认。
-   * confirmedScriptHash：用户确认风险后回带，让后端校验哈希是否仍匹配。
-   */
-  async function start(id: string, confirmedScriptHash?: string): Promise<StartResult> {
-    assertNotRecovering(id)
-    if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
-    operationBusy.value[id] = true
+  // Only the old process's intermediate stop belongs to restart. Once the
+  // request has completed, even an immediate clean exit is a terminal result.
+  const restarting = new Set<string>()
+  async function launch(id: string, op: PendingOp, confirmedScriptHash?: string): Promise<StartResult> {
+    claimOperation(id)
+    if (op === 'restart') {
+      restarting.add(id)
+      patch(id, { restarting: true })
+    }
     try {
-      const r = await api.start(id, confirmedScriptHash)
-      if (!r.ok) {
-        // 409：脚本风险变化需确认，不动本地状态
-        return { confirmation: r.confirmation }
+      const before = findApp(id)
+      const result = await api[op](id, confirmedScriptHash)
+      restarting.delete(id)
+      if (!result.ok) {
+        if (op === 'restart') patch(id, { restarting: false })
+        return { confirmation: result.confirmation }
       }
-      await refreshRuntime(id)
-      return { configUpdatedToast: !!r.data.configUpdated }
+      await reconcileOperation(id, before, result.data.app)
+      return { configUpdatedToast: !!result.data.configUpdated }
     } catch (e: any) {
+      restarting.delete(id)
+      if (op === 'restart') patch(id, { restarting: false })
       await refreshRuntime(id).catch(() => {})
       error.value = e?.message || String(e)
       throw e
-    } finally { delete operationBusy.value[id] }
+    } finally {
+      delete operationBusy.value[id]
+    }
   }
+
+  const start = (id: string, hash?: string) => launch(id, 'start', hash)
+  const restart = (id: string, hash?: string) => launch(id, 'restart', hash)
+
   async function stop(id: string) {
-    assertNotRecovering(id)
-    if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
-    operationBusy.value[id] = true
-    const prev = apps.value.find(a => a.id === id)?.status
+    const prev = claimOperation(id)?.status
     patch(id, { status: 'stopping' })
     try {
-      await api.stop(id)
-      await refreshRuntime(id)
+      const before = findApp(id)
+      const result = await api.stop(id)
+      await reconcileOperation(id, before, result.app)
     } catch (e: any) {
-      if (prev) patch(id, { status: prev })
+      if (prev && findApp(id)?.status === 'stopping') patch(id, { status: prev })
       void refreshRuntime(id).catch(() => {})
       error.value = e?.message || String(e)
       throw e
-    } finally { delete operationBusy.value[id] }
-  }
-  /**
-   * 重启一个 app。同 start，可能返回 confirmation。
-   * confirmedScriptHash：用户确认风险后回带。
-   */
-  async function restart(id: string, confirmedScriptHash?: string): Promise<StartResult> {
-    assertNotRecovering(id)
-    if (operationBusy.value[id]) throw new Error(tr('已有启停操作进行中，请稍后重试'))
-    operationBusy.value[id] = true
-    const prev = apps.value.find(a => a.id === id)?.status
-    patch(id, { restarting: true })
-    try {
-      const r = await api.restart(id, confirmedScriptHash)
-      if (!r.ok) {
-        // 409：取消 restarting 标志，等用户确认后再发起
-        patch(id, { ...(prev ? { status: prev } : {}), restarting: false })
-        return { confirmation: r.confirmation }
-      }
-      await refreshRuntime(id)
-      return { configUpdatedToast: !!r.data.configUpdated }
-    } catch (e: any) {
-      patch(id, { ...(prev ? { status: prev } : {}), restarting: false })
-      await refreshRuntime(id).catch(() => {})
-      error.value = e?.message || String(e)
-      throw e
-    } finally { delete operationBusy.value[id] }
+    } finally {
+      delete operationBusy.value[id]
+    }
   }
 
-  /**
-   * 用户在 ConfirmCard 上确认风险后，按记下的 pending op 重试原操作。
-   *   - op='start' → apps.start(id, hash)
-   *   - op='restart' → apps.restart(id, hash)
-   * 返回值与 start/restart 一致（若期间脚本再次变化，会再带 confirmation）。
-   */
-  async function resumeAfterConfirm(id: string, op: PendingOp, confirmedScriptHash: string): Promise<StartResult> {
-    if (op === 'restart') return restart(id, confirmedScriptHash)
-    return start(id, confirmedScriptHash)
-  }
   async function remove(id: string) {
     await api.deleteApp(id)
     apps.value = apps.value.filter((a) => a.id !== id)
@@ -179,13 +200,13 @@ export const useAppsStore = defineStore('apps', () => {
   }
 
   async function checkRuntime(id: string) {
-    const updated = await api.checkRuntime(id)
-    patchFull(updated)
+    const before = findApp(id)
+    await reconcileOperation(id, before, await api.checkRuntime(id))
   }
 
   async function update(id: string, body: Record<string, unknown>) {
-    const updated = await api.updateApp(id, body)
-    patchFull(updated)
+    const before = findApp(id)
+    await reconcileOperation(id, before, await api.updateApp(id, body))
   }
 
   async function moveToGroup(id: string, groupId: string) {
@@ -197,7 +218,7 @@ export const useAppsStore = defineStore('apps', () => {
   /** 设置卡片背景色（文字色由前端实时计算，不持久化）。 */
   async function setCardColor(id: string, cardColor: string) {
     const updated = await api.updateApp(id, { cardColor })
-    patchFull(updated)
+    patch(id, { cardColor: updated.cardColor })
   }
 
   /**
@@ -222,26 +243,37 @@ export const useAppsStore = defineStore('apps', () => {
     try {
       await api.reorderApps(optimistic.map((a) => a.id))
     } catch (e) {
-      apps.value = previous
+      // Roll back positions only. A newer reorder or a project created,
+      // removed or refreshed while saving must not be undone.
+      const current = new Map(apps.value.map(a => [a.id, a]))
+      if (apps.value.every((a, i) => optimistic[i]?.id === a.id) && current.size === previous.length) {
+        apps.value = previous.map(a => ({ ...current.get(a.id)!, sortOrder: a.sortOrder }))
+      } else {
+        await load(true)
+      }
       throw e
     }
   }
 
   /** 手动设置服务角色（锁定为 manual）。后端会广播 app:services，这里在请求确认后立即本地更新，避免等待 WS 广播造成闪烁。 */
-  async function setServiceRole(appId: string, serviceId: string, role: import('@/types').ServiceRole) {
-    await api.setServiceRole(appId, serviceId, role)
-    const a = apps.value.find((x) => x.id === appId)
-    if (a && a.services) {
-      a.services = a.services.map((s) =>
-        s.id === serviceId ? { ...s, role, roleSource: 'manual' as const } : s
-      )
+  async function changeRole(appId: string, serviceId: string, role?: ServiceRole) {
+    const before = findApp(appId)
+    const result = role
+      ? await api.setServiceRole(appId, serviceId, role)
+      : await api.reidentifyService(appId, serviceId)
+    const current = findApp(appId)
+    if (!current || current.runId !== before?.runId) return
+    if (current.services !== before?.services || !current.services) {
+      await refreshRuntime(appId).catch(() => load(true))
+      return
     }
+    patch(appId, { services: current.services.map(service =>
+      service.id === serviceId ? { ...service, role: result.role, roleSource: result.roleSource } : service
+    ) })
   }
 
-  /** 强制重新识别某服务角色（重置为 auto）。后端重新探测后广播 app:services，本地不乐观更新。 */
-  async function reidentifyService(appId: string, serviceId: string) {
-    await api.reidentifyService(appId, serviceId)
-  }
+  const setServiceRole = (id: string, serviceId: string, role: ServiceRole) => changeRole(id, serviceId, role)
+  const reidentifyService = (id: string, serviceId: string) => changeRole(id, serviceId)
 
   function patch(id: string, p: Partial<AppView>) {
     const idx = apps.value.findIndex((a) => a.id === id)
@@ -250,6 +282,31 @@ export const useAppsStore = defineStore('apps', () => {
   function patchFull(a: AppView) {
     const idx = apps.value.findIndex((x) => x.id === a.id)
     if (idx >= 0) apps.value[idx] = a
+  }
+
+  function applyRuntime(app: AppView, current: AppView) {
+    const waiting = restarting.has(app.id) || app.status === 'starting'
+    patchFull({ ...app, restarting: current.restarting && waiting })
+  }
+
+  // The command already succeeded. Use its view unless a concurrent event or
+  // edit made that view stale. A missing read must never resubmit the action.
+  async function reconcileOperation(id: string, before: AppView | undefined, view?: AppView) {
+    if (view?.id === id && before && before === findApp(id)) {
+      applyRuntime(view, before)
+      return
+    }
+    const current = findApp(id)
+    try {
+      await refreshRuntime(id)
+    } catch {
+      if (current && current === findApp(id)) {
+        patch(id, { status: 'unknown', runtimeCheck: { state: 'unknown' }, restarting: false, services: [], lastUrl: '' })
+      }
+      // Reconcile once more in the background. A disconnected socket also
+      // requests a fresh snapshot on hello.
+      void refreshRuntime(id).catch(() => {})
+    }
   }
 
   // Serialize per-project refreshes. If an event arrives while HTTP is in flight,
@@ -264,61 +321,69 @@ export const useAppsStore = defineStore('apps', () => {
       try {
         do {
           state.dirty = false
-          const updated = await api.getApp(id)
+          const before = findApp(id)
+          let updated: AppView
+          try {
+            updated = await api.getApp(id)
+          } catch (err) {
+            if (state.dirty) continue
+            throw err
+          }
           if (state.dirty) continue
-          const current = apps.value.find(a => a.id === id)
+          const current = findApp(id)
           if (!current) return
-          const restartFinished = ['running', 'degraded', 'failed'].includes(updated.status)
-          patchFull({ ...updated, restarting: current.restarting && !restartFinished })
+          if (current !== before) {
+            state.dirty = true
+            continue
+          }
+          applyRuntime(updated, current)
         } while (state.dirty)
       } finally { refreshes.delete(id) }
     })()
     return state.promise
   }
 
-  /** Status/URL/service events invalidate one authoritative runtime snapshot. */
-  function handleWS(msg: WSMessage) {
-    if (msg.type === 'hello') {
-      for (const a of apps.value) void refreshRuntime(a.id).catch(() => {})
-      return
-    }
-    if (!msg.appId) return
-    const a = apps.value.find((x) => x.id === msg.appId)
-    if (!a && msg.type !== 'app:log') { void load(); return }
-    switch (msg.type) {
-      case 'app:status':
-      case 'app:url':
-      case 'app:services':
-        if (a) void refreshRuntime(a.id).catch(() => {})
-        break
-      case 'app:log':
-        if (msg.log) {
-          const arr = liveLogs.value[msg.appId] || []
-          arr.push(msg.log)
-          // 限制内存：每 app 最多保留 2000 条
-          if (arr.length > 2000) arr.splice(0, arr.length - 2000)
-          liveLogs.value = { ...liveLogs.value, [msg.appId]: arr }
-        }
-        break
-      case 'app:event':
-        // 事件可顺带作为提示日志
-        break
-    }
-  }
-
-  function clearLiveLogs(appId: string) {
-    liveLogs.value = { ...liveLogs.value, [appId]: [] }
-  }
-
-  /** 订阅 WS（应在 App 启动时调用一次） */
+  // A scan can emit status, URL and services together. Coalesce for a fixed
+  // window so a busy stream never defers the refresh indefinitely.
   function bindWS() {
-    wsClient.on(handleWS)
+    const queued = new Set<string>()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function flush() {
+      timer = undefined
+      const ids = [...queued]
+      queued.clear()
+      const batch = ids.length > 4 || ids.some(id => !findApp(id))
+      if (batch) void load(true)
+      for (const id of ids) {
+        // Lists intentionally preserve cards with a command in flight.
+        if (!batch || operationBusy.value[id]) void refreshRuntime(id).catch(() => load(true))
+      }
+    }
+    const off = wsClient.on(msg => {
+      if (msg.type === 'hello') {
+        if (listRequest || !loading.value || apps.value.length) void load(true)
+        return
+      }
+      if (!msg.appId || !['app:status', 'app:url', 'app:services'].includes(msg.type)) return
+      const pending = refreshes.get(msg.appId)
+      if (pending) {
+        pending.dirty = true
+        return
+      }
+      queued.add(msg.appId)
+      timer ??= setTimeout(flush, 30)
+    })
+    return () => {
+      off()
+      clearTimeout(timer)
+      queued.clear()
+    }
   }
 
   return {
-    apps, loading, error, liveLogs, operationBusy, checkRuntime, refreshRecovering,
-    load, importRaw, createFromCandidate, start, stop, restart, resumeAfterConfirm, remove, rename, openURL, openDir, update, moveToGroup, setCardColor, reorderCards,
+    apps, loading, error, operationBusy, checkRuntime, refreshRecovering,
+    load, findApp, reconcileOperation, importRaw, createFromCandidate, start, stop, restart, resumeAfterConfirm: launch, remove, rename, openURL, openDir, update, moveToGroup, setCardColor, reorderCards,
     setServiceRole, reidentifyService,
-    patch, bindWS, clearLiveLogs,
+    patch, bindWS,
   }
 })

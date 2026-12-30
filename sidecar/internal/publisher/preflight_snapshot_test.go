@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/launcher-sidecar/internal/releaseconfig"
 )
 
 func TestPreflightSnapshotPreservesHashesAndClassification(t *testing.T) {
@@ -40,7 +43,7 @@ func TestPreflightSnapshotPreservesHashesAndClassification(t *testing.T) {
 	if !reflect.DeepEqual(hashes, legacy) {
 		t.Fatal("snapshot format changed")
 	}
-	got := classifyChangesWithHashes(root, changes, nil, nil, hashes)
+	got := classifyChangesWithHashes(root, changes, nil, hashes)
 	for index, change := range changes {
 		if want := classifyOne(root, change, nil); !reflect.DeepEqual(got[index], want) {
 			t.Fatalf("classification/order differs for %s: %+v / %+v", change.Path, got[index], want)
@@ -117,5 +120,103 @@ func TestRepositoryOperationBatchPreservesAllMarkers(t *testing.T) {
 		if err := os.Remove(markerPath); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCandidateCopyAndRenameKeepDiskAndIndexInSync(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-q")
+	ctx := context.Background()
+	for _, status := range []string{" C", " R"} {
+		t.Run(strings.TrimSpace(status), func(t *testing.T) {
+			tmp := t.TempDir()
+			cand := &releaseCandidate{RepoRoot: root, Dir: tmp, Work: filepath.Join(tmp, "work"), Index: filepath.Join(tmp, "index")}
+			writeTestFile(t, filepath.Join(cand.Work, "old.txt"), "same")
+			writeTestFile(t, filepath.Join(root, "new.txt"), "same")
+			if err := stageCandidateBlob(ctx, cand, "old.txt"); err != nil {
+				t.Fatal(err)
+			}
+			change := parseChanges(status + " new.txt\x00old.txt\x00")[0]
+			if err := applySelectedChange(ctx, cand, root, change); err != nil {
+				t.Fatal(err)
+			}
+			staged, err := isolatedGit(ctx, cand, "ls-files", "-z")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"new.txt", "old.txt"} {
+				want := name == "new.txt" || status == " C"
+				_, err := os.Stat(filepath.Join(cand.Work, name))
+				if (err == nil) != want || strings.Contains(staged, name+"\x00") != want {
+					t.Errorf("status %q, %s: want present=%t, stat=%v, index=%q", status, name, want, err, staged)
+				}
+			}
+			got := classifyOne(root, change, nil)
+			if strings.Contains(strings.Join(got.Reasons, " "), "复制") != (status == " C") {
+				t.Errorf("wrong change description: %v", got.Reasons)
+			}
+		})
+	}
+}
+
+func TestUnstableSourceIsNotMissing(t *testing.T) {
+	root := t.TempDir()
+	change := FileChange{Path: "data.txt", Status: " M", Tracked: true}
+	path := filepath.Join(root, change.Path)
+	writeTestFile(t, path, "data")
+	err := readStableSource(context.Background(), path, func(file *os.File, info os.FileInfo) error {
+		writeTestFile(t, path, "data changed")
+		return nil
+	})
+	if err == nil || os.IsNotExist(err) {
+		t.Fatal("changed file accepted", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if hashes, err := fileHashesContext(context.Background(), root, []FileChange{change}, nil); err == nil {
+		t.Fatal("directory passed as a missing file", hashes)
+	}
+}
+
+func statusFingerprint(repo, head, raw string, changes []FileChange) string {
+	return statusFingerprintWithHashes(head, raw, changes, fileHashes(repo, changes, nil))
+}
+
+func fileHashes(repo string, changes []FileChange, excluded map[string]bool) map[string]string {
+	out, _ := fileHashesContext(context.Background(), repo, changes, excluded)
+	return out
+}
+
+func classifyChanges(repo string, changes []FileChange, rules []releaseconfig.FileRule, decisions []ManualDecision) []FileClassification {
+	return applyDecisions(classifyChangesWithHashes(repo, changes, rules, nil), decisions)
+}
+
+func TestCopyBudgetAndDigestUseOpenedFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "source")
+	dest := filepath.Join(root, "copy")
+	writeTestFile(t, path, "abcd")
+	ctx := context.Background()
+	err := readStableSource(ctx, path, func(in *os.File, info os.FileInfo) error {
+		writeTestFile(t, path, "abcd-overflow")
+		return copySource(ctx, in, info, dest, nil, nil)
+	})
+	if err == nil {
+		t.Fatal("growth accepted")
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "abcd" {
+		t.Fatalf("copied past budget %q %v", got, err)
+	}
+	digest, size, err := sourceDigest(ctx, dest, nil)
+	want := sha256.Sum256([]byte("abcd"))
+	if err != nil || digest != hex.EncodeToString(want[:]) || size != 4 {
+		t.Fatalf("%q %d %v", digest, size, err)
+	}
+	if _, err := candidateFileDigest(ctx, root, "copy", nil, func(io.Reader) error { return nil }); err != io.ErrUnexpectedEOF {
+		t.Fatalf("incomplete digest accepted: %v", err)
 	}
 }

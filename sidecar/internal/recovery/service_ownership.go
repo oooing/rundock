@@ -10,34 +10,9 @@ import (
 // protection, but do not advertise a known foreign project's ports as ours.
 // Unknown command lines remain supported when native group identity is proven.
 func FilterServiceProcesses(a *store.App, snapshot RuntimeSnapshot, members map[int]uint64) map[int]uint64 {
-	byPID := map[int]Process{}
-	for _, p := range snapshot.Processes {
-		byPID[p.PID] = p
-	}
-	foreign := map[int]bool{}
-	for pid, created := range members {
-		p, ok := byPID[pid]
-		if !ok || created == 0 || p.Created != strconv.FormatUint(created, 10) {
-			continue
-		}
-		var matches []*store.App
-		for _, project := range snapshot.Projects {
-			if project != nil && Belongs(project.Cwd, p) {
-				matches = append(matches, project)
-			}
-		}
-		for _, project := range matches {
-			moreSpecific := false
-			for _, other := range matches {
-				if !SameProject(project.Cwd, other.Cwd) && Inside(project.Cwd, other.Cwd) {
-					moreSpecific = true
-				}
-			}
-			if !moreSpecific && !SameProject(a.Cwd, project.Cwd) {
-				foreign[p.PID] = true
-			}
-		}
-	}
+	idx := snapshot.forProject(a)
+	byPID := idx.byPID
+	root := idx.scope[projectPath{a.Cwd, a.EntryScript}]
 	out := map[int]uint64{}
 	for pid, created := range members {
 		p, exists := byPID[pid]
@@ -48,7 +23,7 @@ func FilterServiceProcesses(a *store.App, snapshot RuntimeSnapshot, members map[
 		excluded := false
 		for !seen[p.PID] {
 			seen[p.PID] = true
-			if foreign[p.PID] {
+			if match := idx.direct[p.PID]; match != "" && match != root {
 				excluded = true
 				break
 			}

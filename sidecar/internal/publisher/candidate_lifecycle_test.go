@@ -1,10 +1,14 @@
 package publisher
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/launcher-sidecar/internal/store"
 )
 
 func TestCandidateCloseOnlyCleansIdleOwnedSnapshots(t *testing.T) {
@@ -112,5 +116,43 @@ func TestCandidateReplacementPreservesOtherRepositories(t *testing.T) {
 	}
 	if _, err := os.Stat(other.Dir); err != nil {
 		t.Fatal("other repository tree removed")
+	}
+}
+
+func TestCancelledCandidateCannotEnterIndexTransaction(t *testing.T) {
+	svc, repo, cleanup := newReleaseFixture(t)
+	defer cleanup()
+	ctx := context.Background()
+	writeTestFile(t, filepath.Join(repo, "tracked.txt"), "change for cancelled publish")
+	req := acceptCandidate(t, svc, CreateRequest{SelectedPaths: []string{"tracked.txt"}, CreateTag: boolPtr(false), VersionMode: VersionModeUnchanged})
+	pf, err := svc.PreflightLocal(ctx, "app1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.reserve(repo) {
+		t.Fatal("expected idle repository")
+	}
+	defer svc.release(repo)
+	cand := svc.lookupCandidate(req.CandidateID)
+	plan := &executionPlan{CandidateID: cand.ID, Intent: IntentFormal, CandidateFingerprint: cand.Fingerprint, CandidateTreeHash: cand.TreeHash}
+	index := filepath.Join(cand.GitDir, "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.CancelCandidate("app1", cand.ID); err != nil {
+		t.Fatal(err)
+	}
+	run := &store.ReleaseRun{AppID: "app1", RepoRoot: repo}
+	if _, err = svc.commitAcceptedCandidate(ctx, run, plan, pf, "cancelled"); err == nil {
+		t.Fatal("cancelled candidate committed")
+	}
+	after, err := os.ReadFile(index)
+	if err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("index changed: %v", err)
+	}
+	head, err := gitOutput(ctx, repo, "rev-parse", "HEAD")
+	if err != nil || head != pf.HeadSHA || fileExists(index+".lock") {
+		t.Fatalf("HEAD or lock changed: %s %v", head, err)
 	}
 }

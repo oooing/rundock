@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/launcher-sidecar/internal/store"
@@ -35,21 +33,7 @@ func (s *Service) recoverLocalBuild(run *store.ReleaseRun) error {
 	if run.Status != "queued" && run.Status != "running" {
 		return nil // A cancelled/failed operation keeps its original result.
 	}
-	if err := s.store.UpdateReleaseRun(run.ID, "failed", "local_interrupted", run.CommitSHA, "local_build_interrupted", "本地构建被中断；已保存产物仍可取回，需要继续构建时请重新开始", true); err != nil {
-		return err
-	}
-	targets, err := s.store.ReleaseTargetRuns(run.ID)
-	if err != nil {
-		return err
-	}
-	for _, target := range targets {
-		if target.Status != "succeeded" {
-			if err := s.store.UpdateReleaseTargetRun(run.ID, target.TargetID, "failed", "interrupted", "local_build_interrupted", "构建进程已结束，请重新开始", false, true); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return s.store.StopLocalBuild(run, "local_interrupted", "local_build_interrupted", "本地构建被中断；已保存产物仍可取回，需要继续构建时请重新开始")
 }
 
 // Formal tasks can also have completed local, undelivered outputs. Recover
@@ -122,7 +106,8 @@ func (s *Service) reconcileLocalArtifactTarget(ctx context.Context, run *store.R
 	if err := lease.holdTree(ctx, dir); err != nil {
 		return err
 	}
-	manifest, err := expectedRecoveredManifest(run, plan, target, artifacts)
+	targetRun := plan.targetRun(run, target)
+	manifest, _, err := localArtifactPlan(&targetRun, target, artifacts)
 	if err != nil {
 		return err
 	}
@@ -148,66 +133,4 @@ func (s *Service) reconcileLocalArtifactTarget(ctx context.Context, run *store.R
 	}
 	s.log(run.ID, "event", target.Name+"：已核验并恢复保存的本地产物；任务仍为中断，未继续执行")
 	return nil
-}
-
-func expectedRecoveredManifest(run *store.ReleaseRun, plan *executionPlan, target planTarget, artifacts []*store.ReleaseArtifact) (localArtifactManifest, error) {
-	manifest := localArtifactManifest{SchemaVersion: 1, RunID: run.ID, AppID: run.AppID, TargetID: target.ID, Files: []localArtifactFile{}}
-	selected := map[string]*store.ReleaseArtifact{}
-	version, _ := plan.releaseVersionForGroup(target.VersionGroup)
-	rules := target.ArtifactRules
-	for _, artifact := range artifacts {
-		if artifact.ReleaseRunID != run.ID || artifact.TargetID != target.ID {
-			continue
-		}
-		if !validLocalArtifactName(artifact.Path) {
-			return manifest, errors.New("数据库捕获元数据无效")
-		}
-		name, err := filepath.Rel(filepath.Clean(target.WorkingDir), filepath.FromSlash(artifact.Path))
-		if err != nil || !validLocalArtifactName(filepath.ToSlash(name)) {
-			return manifest, errors.New("数据库捕获路径不属于目标目录")
-		}
-		if len(rules) == 0 {
-			selected[artifact.Path] = artifact
-		}
-	}
-	for _, rule := range rules {
-		pattern := strings.NewReplacer("${VERSION}", version.TargetVersion, "${TAG}", version.TagName).Replace(rule.Pattern)
-		count := 0
-		for _, artifact := range artifacts {
-			if artifact.ReleaseRunID != run.ID || artifact.TargetID != target.ID {
-				continue
-			}
-			name, _ := filepath.Rel(filepath.Clean(target.WorkingDir), filepath.FromSlash(artifact.Path))
-			if globPattern(pattern).MatchString(filepath.ToSlash(name)) {
-				selected[artifact.Path] = artifact
-				count++
-			}
-		}
-		if count < rule.Min || count > rule.Max {
-			return manifest, errors.New("数据库捕获的最终产物数量不满足已冻结规则")
-		}
-	}
-	paths := make([]string, 0, len(selected))
-	for path := range selected {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	if len(paths) == 0 || len(paths) > 2000 {
-		return manifest, errors.New("缺少已捕获的最终产物")
-	}
-	names := map[string]bool{}
-	for _, path := range paths {
-		artifact := selected[path]
-		if artifact.SizeBytes <= 0 || !validLocalDigest(artifact.SHA256) {
-			return manifest, errors.New("数据库捕获的最终产物元数据无效")
-		}
-		name, _ := filepath.Rel(filepath.Clean(target.WorkingDir), filepath.FromSlash(path))
-		name = filepath.ToSlash(name)
-		if names[strings.ToLower(name)] {
-			return manifest, errors.New("数据库捕获产物名称冲突")
-		}
-		names[strings.ToLower(name)] = true
-		manifest.Files = append(manifest.Files, localArtifactFile{ID: localArtifactID(run.ID, target.ID, name), Name: name, SizeBytes: artifact.SizeBytes, SHA256: artifact.SHA256})
-	}
-	return manifest, nil
 }

@@ -379,21 +379,16 @@ func TestFrozenArtifactVerificationDetectsReplacement(t *testing.T) {
 	if err := svc.store.CreateReleaseRun(run); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(repo, "dist", "app.zip")
-	hash, err := hashArtifact(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, _ := os.Stat(path)
-	if err := svc.store.AddReleaseArtifact(run.ID, "web", "dist/app.zip", info.Size(), hash); err != nil {
-		t.Fatal(err)
-	}
 	target := planTarget{ID: "web", Name: "Web", Artifacts: []string{"dist/*.zip"}}
-	if err := svc.verifyFrozenTargetArtifacts(run, target); err != nil {
+	if err := svc.captureTargetArtifacts(context.Background(), run, target, repo); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(repo, "dist", "app.zip")
+	if err := svc.verifyFrozenTargetArtifacts(context.Background(), run, target); err != nil {
 		t.Fatalf("unchanged artifact rejected: %v", err)
 	}
 	writeTestFile(t, path, "other")
-	if err := svc.verifyFrozenTargetArtifacts(run, target); err == nil {
+	if err := svc.verifyFrozenTargetArtifacts(context.Background(), run, target); err == nil {
 		t.Fatal("replaced artifact was accepted")
 	}
 }

@@ -49,7 +49,7 @@ async function refresh() {
     const result = await api.restartPlan(id, abort.signal)
     if (disposed || current !== generation || id !== props.appId) return
     plan.value = result
-    if (result.reasonCode === 'stopped') await store.load()
+    if (result.reasonCode === 'stopped') await store.load(true)
     if (result.expiresAt) {
       const remaining = Date.parse(result.expiresAt) - Date.now()
       expired.value = !Number.isFinite(remaining) || remaining <= 0
@@ -90,12 +90,14 @@ async function confirm() {
   submitting.value = true; store.operationBusy[id] = true
   error.value = ''; message.value = tr('正在重启…')
   try {
+    const before = store.findApp(id)
     const result = await api.confirmRestart(id, token)
     if (result.restarting && result.instanceId) {
       message.value = tr('启动器正在重启 RunDock，等待后台重新连接…')
       await waitForBackend(result.instanceId)
     }
-    await store.load()
+    if (result.restarting) await store.load(true)
+    await store.reconcileOperation(id, before, result.app)
     if (!disposed && props.appId === id) {
       done.value = true
       message.value = result.restarting ? tr('RunDock 后台已重启并重新连接。') : tr('项目已重新启动，正在等待服务就绪。')

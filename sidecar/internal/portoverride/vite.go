@@ -5,15 +5,14 @@ package portoverride
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/launcher-sidecar/internal/entry"
 	"github.com/launcher-sidecar/internal/store"
 )
 
@@ -31,6 +30,14 @@ type Definition struct {
 var viteCommand = regexp.MustCompile(`^vite(?:\s+--config\s+[A-Za-z0-9_./:\\-]+|\s+--strictPort)*$`)
 
 func Inspect(a *store.App) (*Definition, error) {
+	return inspect(a, entry.ReadText)
+}
+
+func InspectText(a *store.App, text string) (*Definition, error) {
+	return inspect(a, func(string) (string, error) { return text, nil })
+}
+
+func inspect(a *store.App, read func(string) (string, error)) (*Definition, error) {
 	if a == nil || a.AdapterType != "npm" || !strings.EqualFold(filepath.Base(a.EntryScript), "package.json") || !strings.EqualFold(filepath.Clean(a.Cwd), filepath.Dir(a.EntryScript)) {
 		return nil, fmt.Errorf("此启动方式尚未适配临时端口；不会修改配置或停止占用程序")
 	}
@@ -38,14 +45,9 @@ func Inspect(a *store.App) (*Definition, error) {
 	if (cmd != "npm" && cmd != "npm.cmd") || len(a.Args) != 2 || a.Args[0] != "run" {
 		return nil, fmt.Errorf("仅支持已声明兼容的单服务 npm run 启动；工作区和自定义命令尚未适配")
 	}
-	f, err := os.Open(a.EntryScript)
+	text, err := read(a.EntryScript)
 	if err != nil {
 		return nil, fmt.Errorf("无法读取项目的临时端口适配声明")
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 1024*1024+1))
-	if err != nil || len(raw) > 1024*1024 {
-		return nil, fmt.Errorf("项目配置无法安全读取")
 	}
 	var pkg struct {
 		Scripts    map[string]string `json:"scripts"`
@@ -54,7 +56,7 @@ func Inspect(a *store.App) (*Definition, error) {
 			TemporaryPort *Definition `json:"temporaryPort"`
 		} `json:"rundock"`
 	}
-	if json.Unmarshal(raw, &pkg) != nil {
+	if json.Unmarshal([]byte(text), &pkg) != nil {
 		return nil, fmt.Errorf("项目配置不是有效的 JSON")
 	}
 	d := pkg.RunDock.TemporaryPort

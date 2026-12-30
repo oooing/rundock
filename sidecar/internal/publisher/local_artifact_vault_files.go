@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/launcher-sidecar/internal/projectpath"
 )
 
 var localIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
@@ -69,7 +71,7 @@ func ensureLocalDirectory(root, relative string) error {
 			return err
 		}
 		info, err := os.Lstat(current)
-		if err != nil || isPathLink(info) || !info.IsDir() {
+		if err != nil || projectpath.IsLink(info) || !info.IsDir() {
 			return errors.New("本地产物目录不能经过符号链接或目录联接")
 		}
 	}
@@ -78,7 +80,7 @@ func ensureLocalDirectory(root, relative string) error {
 
 func checkedLocalPath(root, relative string, directory bool) (string, error) {
 	rootInfo, err := os.Lstat(root)
-	if err != nil || isPathLink(rootInfo) || !rootInfo.IsDir() {
+	if err != nil || projectpath.IsLink(rootInfo) || !rootInfo.IsDir() {
 		return "", errors.New("本地产物目录不存在或已被替换")
 	}
 	path, err := secureProjectPath(root, relative, directory)
@@ -86,7 +88,7 @@ func checkedLocalPath(root, relative string, directory bool) (string, error) {
 		return "", err
 	}
 	info, err := os.Lstat(path)
-	if err != nil || isPathLink(info) || (!directory && !info.Mode().IsRegular()) {
+	if err != nil || projectpath.IsLink(info) || (!directory && !info.Mode().IsRegular()) {
 		return "", errors.New("本地产物必须是普通文件，不能经过目录链接")
 	}
 	return path, nil
@@ -108,7 +110,7 @@ func openCheckedLocalFile(root, relative string) (*os.File, error) {
 	after, statErr := file.Stat()
 	_, pathErr := checkedLocalPath(root, relative, false)
 	latest, latestErr := os.Lstat(path)
-	if statErr != nil || pathErr != nil || latestErr != nil || !after.Mode().IsRegular() || isPathLink(after) || !os.SameFile(before, after) || !os.SameFile(latest, after) {
+	if statErr != nil || pathErr != nil || latestErr != nil || !after.Mode().IsRegular() || projectpath.IsLink(after) || !os.SameFile(before, after) || !os.SameFile(latest, after) {
 		file.Close()
 		return nil, errors.New("本地产物路径在读取期间发生变化")
 	}
@@ -122,7 +124,7 @@ func verifyLocalFile(ctx context.Context, root string, value localArtifactFile) 
 	}
 	info, statErr := file.Stat()
 	hash := sha256.New()
-	n, readErr := io.Copy(hash, &localArtifactContextReader{ctx: ctx, reader: file})
+	n, readErr := io.Copy(hash, contextHashReader{ctx: ctx, reader: file})
 	if statErr != nil || info.Size() != value.SizeBytes || n != value.SizeBytes || readErr != nil || hex.EncodeToString(hash.Sum(nil)) != value.SHA256 {
 		file.Close()
 		if ctx.Err() != nil {
@@ -152,7 +154,7 @@ func copyLocalArtifact(ctx context.Context, sourceRoot, sourceRelative, destinat
 		return err
 	}
 	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(out, hash), &localArtifactContextReader{ctx: ctx, reader: in})
+	n, copyErr := io.Copy(io.MultiWriter(out, hash), contextHashReader{ctx: ctx, reader: in})
 	syncErr, closeErr := out.Sync(), out.Close()
 	if copyErr != nil {
 		return copyErr
@@ -199,16 +201,4 @@ func readLocalManifest(dir string) ([]byte, error) {
 		return nil, errors.New("本地产物清单不可读取")
 	}
 	return raw, nil
-}
-
-type localArtifactContextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r *localArtifactContextReader) Read(value []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(value)
 }

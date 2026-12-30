@@ -97,7 +97,7 @@ func runConPTYBat(t *testing.T, script, cwd string) string {
 		output.WriteString(line + "\n")
 		mu.Unlock()
 	})
-	session, pid, err := startConPTY(ctx, os.Getenv("ComSpec"), []string{"/d", "/s", "/c", "call", script}, cwd, mergeEnv(nil), lb.feed)
+	session, pid, err := startConPTY(ctx, os.Getenv("ComSpec"), []string{"/d", "/s", "/c", "call", script}, cwd, mergeEnv(nil), lb)
 	if err != nil {
 		t.Skipf("ConPTY unavailable: %v", err)
 	}

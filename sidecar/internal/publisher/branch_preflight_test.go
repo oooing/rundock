@@ -81,7 +81,7 @@ func TestReleaseBranchPreflight(t *testing.T) {
 				branch = "new-release"
 			}
 			run := &store.ReleaseRun{RepoRoot: repo, RemoteName: "origin", Branch: branch}
-			issue := svc.checkReleaseBranch(context.Background(), run, strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD")))
+			issue := svc.checkReleaseBranch(context.Background(), run, nil, strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD")))
 			blocked := scenario == "remote-ahead" || scenario == "diverged" || scenario == "push-destination"
 			if blocked && (issue == nil || issue.Code != "branch_behind") || !blocked && issue != nil {
 				t.Fatalf("unexpected issue: %+v", issue)
